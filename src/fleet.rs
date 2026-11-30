@@ -1623,11 +1623,15 @@ impl Fleet {
                 return;
             }
             Out::Failed(why) => {
-                self.trace.event(json!({"event":"sync_failed","group":gi+1,"elapsed_ms":s.at.elapsed().as_millis()}));
                 let g = &mut self.groups[gi];
                 g.sync_rtt_ms=g.sync_rtt_ms.max(s.at.elapsed().as_secs_f64()*1000.0);
                 g.failures += 1;
                 g.retry_at = now + sync::backoff(g.failures);
+                // The dispatch trace is shareable. Keep the HTTP code, never a URL or server text.
+                let http_status = why.split_once("HTTP ")
+                    .and_then(|(_, message)| message.get(..3)?.parse::<u16>().ok());
+                self.trace.event(json!({"event":"sync_failed","group":gi+1,"engine":s.engine,"want_ms":s.want,
+                    "elapsed_ms":s.at.elapsed().as_millis(),"http_status":http_status,"retry_ms":g.retry_at.duration_since(now).as_millis()}));
                 // A body the server cannot read is this client's to fix: said, not only tried again.
                 if why.starts_with("HTTP 400") || (g.failures >= 3 && g.failures % 6 == 3) {
                     self.ui.glog(gi, format!("{C_BAD}[同步]{C_END} 同步失败（{why}），稍后重试；算完的结果存在本地，不会丢"));
@@ -1637,7 +1641,7 @@ impl Fleet {
             }
         };
         let incoming=r["pack"]["tasks"].as_array().map_or(0,Vec::len);
-        self.trace.event(json!({"event":"sync_reply","group":gi+1,"elapsed_ms":s.at.elapsed().as_millis(),"want_ms":s.want,"rows":incoming,"next_ms":r["next_ms"],"dials":r["dials"],"early":r["early"],"busy":r["busy"],"paused":r["paused"],"stale":r["stale"],"join":r["join"],"engine":s.engine,"riven":r["work"]["kind"]=="riven_gain"}));
+        self.trace.event(json!({"event":"sync_reply","group":gi+1,"elapsed_ms":s.at.elapsed().as_millis(),"want_ms":s.want,"rows":incoming,"next_ms":r["next_ms"],"dials":r["dials"],"early":r["early"],"empty":r["empty"],"busy":r["busy"],"paused":r["paused"],"stale":r["stale"],"join":r["join"],"engine":s.engine,"riven":r["work"]["kind"]=="riven_gain"}));
         if r["fallback"] == json!(7) {
             return self.fall_back("服务器暂时关闭了协议 8");
         }
@@ -1717,14 +1721,16 @@ impl Fleet {
             self.busy_said = Some(Instant::now());
             self.ui.log(format!("{C_GO}[服务器]{C_END} 服务器繁忙，暂不派新活；算完的结果先存在本地"));
         }
-        // AN OLDER ENGINE STILL ACCEPTED: the site serves `engine` now.
-        if let Some(e) = r["engine"].as_str().filter(|e| *e != self.rel.engine) {
+        // A late reply to an old sync describes the release at request time.
+        let current_engine = s.engine == self.rel.engine;
+        if let Some(e) = r["engine"].as_str().filter(|e| current_engine && *e != self.rel.engine) {
             self.served_moved(e.to_string(), r["accepted_until"].as_str().map(String::from));
         }
+        let returning_grants = !current_engine || self.switch_to.is_some() || self.quit() || self.held_why().is_some();
         let pack = &r["pack"];
         if let (Some(rows), Some(lease)) = (pack["tasks"].as_array().filter(|t| !t.is_empty()), pack["lease"].as_str()) {
             self.groups[gi].last_received=Some(now);self.groups[gi].nothing_at=None;
-            if self.quit() || self.held_why().is_some() || s.engine != self.rel.engine {
+            if returning_grants {
                 // Not to be computed: the next sync names none of it, so it goes back.
                 self.groups[gi].give_back = true;
                 return;
@@ -1752,7 +1758,7 @@ impl Fleet {
         let w = r["work"].clone();
         if w["kind"] == json!("riven_gain") {
             let verifier = self.groups[gi].verifier.clone();
-            if self.quit() || self.held_why().is_some() {
+            if returning_grants {
                 Self::release_lease(&self.net, &verifier, w["lease"].as_str().unwrap_or(""), w["code"].as_str());
             } else {
                 self.start(gi, verifier, w, None);
@@ -3092,10 +3098,13 @@ impl Fleet {
                 }
             }
         }
+        // Each protocol 8 sync carries its engine. Once local work drains,
+        // other groups may switch while a slow peer's reply is still in flight.
+        // take_sync records acknowledgments and gives back late grants.
         let idle = self.tasks.is_empty()
             && self.packs.is_empty()
             && self.sending.is_empty()
-            && self.groups.iter().all(|g| g.asking.is_none() && g.syncing.is_none());
+            && self.groups.iter().all(|g| g.asking.is_none());
         if idle {
             if let Some((rel, code)) = self.switch_to.take() {
                 self.take_engine(rel, code);
@@ -3108,6 +3117,7 @@ impl Fleet {
         self.swap_code(code);
         self.ui.status(|s| {s.engine = rel.engine.clone();s.note.clear();});
         self.rel = rel;
+        self.stale = false;
         self.accepted_until=None;self.waiting_said=None;
         if let Err(e)=crate::engine_update::remember(&self.paths,&self.rel) {self.ui.log(format!("{C_GO}[引擎]{C_END} 保存引擎选择失败：{e}"));}
     }

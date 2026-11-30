@@ -47,7 +47,13 @@ pub struct Release {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct Accepted { pub engine: String, pub until: String }
+pub struct Accepted {
+    pub engine: String,
+    pub until: String,
+    /// This engine can only witness a row already answered by another owner and network.
+    #[serde(default)]
+    pub join: bool,
+}
 
 const ID_OK: fn(&str) -> bool = |s| !s.is_empty() && s.len() <= 40 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
 

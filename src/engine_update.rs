@@ -76,7 +76,7 @@ impl State {
             return false;
         }
         latest.accepted.iter().any(|r| {
-            r.engine == current.engine
+            r.engine == current.engine && !r.join
                 && crate::sys::parse_iso(&r.until)
                     .is_some_and(|until| until > now.saturating_add(EXPIRY_MARGIN_MS))
         })
@@ -210,10 +210,17 @@ mod tests {
         latest.accepted.push(work::Accepted {
             engine: "old".into(),
             until: crate::sys::iso(now + 72 * 3_600_000),
+            join: false,
         });
         let mut s = State::default();
         s.observe(&old, &latest, now);
         assert!(s.can_wait(&old, &latest, 48, now));
+        // The same expiry can now describe witness-only work. Read the wire
+        // shape: an older saved manifest without `join` stays compatible.
+        let mut manifest = serde_json::json!({"engine":"new", "wasm":"a", "accepted":[{"engine":"old", "until":latest.accepted[0].until}]});
+        assert!(s.can_wait(&old, &work::parse_release(&manifest).unwrap(), 48, now));
+        manifest["accepted"][0]["join"] = serde_json::json!(true);
+        assert!(!s.can_wait(&old, &work::parse_release(&manifest).unwrap(), 48, now));
         latest.engine = "newer".into();
         s.observe(&old, &latest, now + 24 * 3_600_000);
         s = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
@@ -223,7 +230,7 @@ mod tests {
         latest.accepted.clear();
         assert!(!s.can_wait(&old, &latest, 48, now));
         let unsafe_old=rel("c43203504fc4");
-        latest.accepted.push(work::Accepted { engine:unsafe_old.engine.clone(),until:crate::sys::iso(now+72*3_600_000) });
+        latest.accepted.push(work::Accepted { engine:unsafe_old.engine.clone(),until:crate::sys::iso(now+72*3_600_000),join:false });
         s.observe(&unsafe_old,&latest,now);
         assert!(!s.can_wait(&unsafe_old,&latest,48,now));
     }
@@ -242,6 +249,7 @@ mod tests {
             latest.accepted = vec![work::Accepted {
                 engine: "old".into(),
                 until,
+                join: false,
             }];
             assert!(!s.can_wait(&old, &latest, 48, now));
         }
