@@ -10,6 +10,7 @@ import re
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -41,6 +42,33 @@ def public_manifest(endpoint, prefix, path):
         return None
 
 
+def put_compressed(client, bucket, key, payload):
+    chunk_size = 1 << 20
+    upload_id = client.create_multipart_upload(
+        Bucket=bucket, Key=key, ContentType='application/octet-stream',
+        ContentEncoding='gzip', CacheControl='public, max-age=86400',
+    )['UploadId']
+
+    def upload_part(item):
+        part, offset = item
+        result = client.upload_part(Bucket=bucket, Key=key, UploadId=upload_id,
+                                    PartNumber=part, Body=payload[offset:offset + chunk_size], EnableMD5=True)
+        return {'PartNumber': part, 'ETag': result['ETag']}
+
+    try:
+        offsets = enumerate(range(0, len(payload), chunk_size), start=1)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            pending = list(pool.map(upload_part, offsets))
+        client.complete_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id,
+                                         MultipartUpload={'Part': pending})
+    except Exception:
+        try:
+            client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
+        except Exception as error:
+            print(f'Could not abort incomplete upload: {type(error).__name__}', flush=True)
+        raise
+
+
 def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key):
     tag = f'engine-{engine}'
     result = subprocess.run(
@@ -60,11 +88,10 @@ def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key)
     stem = f'{engine}-sfe{revision}'
     filenames = [f'{stem}-v3.dll', f'lib{stem}.so', f'lib{stem}-v3.so', f'lib{stem}.dylib']
 
-    def put(path, data, content_type, encoding=None):
-        headers = {'ContentEncoding': encoding} if encoding else {}
+    def put(path, data, content_type):
         client.put_object(Bucket=bucket, Key=f'{prefix}/{path}', Body=data,
                           ContentType=content_type, CacheControl='public, max-age=86400',
-                          EnableMD5=True, **headers)
+                          EnableMD5=True)
 
     for name in filenames:
         names = (name, f'{name}.sha256', f'{name}.build.json')
@@ -93,7 +120,7 @@ def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key)
         started = time.monotonic()
         compressed = gzip.compress(binary, compresslevel=6, mtime=0)
         print(f'{name}: gzip {len(binary)} -> {len(compressed)} bytes in {time.monotonic() - started:.2f}s', flush=True)
-        put(path, compressed, 'application/octet-stream', 'gzip')
+        put_compressed(client, bucket, f'{prefix}/{path}', compressed)
         probe = Request(f'{endpoint}/{prefix}/{path}', headers={'Range': 'bytes=0-1', 'Accept-Encoding': 'gzip'})
         with urlopen(probe, timeout=10) as response:
             if response.headers.get('Content-Encoding') != 'gzip' or response.read(2) != b'\x1f\x8b':
@@ -116,8 +143,9 @@ def main():
     bucket = os.environ['COS_BUCKET']
     region = os.environ['COS_REGION']
     endpoint = f'https://{bucket}.cos.{region}.myqcloud.com'
-    s3 = CosS3Client(CosConfig(Region=region, SecretId=os.environ['COS_SECRET_ID'],
-                               SecretKey=os.environ['COS_SECRET_KEY'], Timeout=45))
+    config = CosConfig(Region=region, SecretId=os.environ['COS_SECRET_ID'],
+                       SecretKey=os.environ['COS_SECRET_KEY'], Timeout=20, AutoSwitchDomainOnRetry=True)
+    s3 = CosS3Client(config, retry=2)
     with tempfile.TemporaryDirectory() as tmp:
         scratch = Path(tmp)
         key = scratch / 'signing-key.pem'
