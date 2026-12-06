@@ -430,16 +430,51 @@ pub fn fetch_official(net: &Net, ui: &Ui, rel: &Release, lib: &std::path::Path) 
     }
 }
 
-/// Whether simfleet's own build of `rel.engine` is published (its `.sha256`),
-/// without fetching it.
+const COS_MIRROR: &str = "https://simfleet-1256076936.cos.ap-guangzhou.myqcloud.com/releases";
+const MIRROR_KEY: &str = "aa8d412d76651bb2475b6d6e004ad0fa5affd971f7f113a0fb467516cf754447";
+const MIRROR_PROBE: Duration = Duration::from_secs(4);
+
+fn native_sources(configured: &str) -> (Option<&'static str>, &str) {
+    let configured = configured.trim_end_matches('/');
+    match configured {
+        crate::config::NATIVE_URL | COS_MIRROR => (Some(COS_MIRROR), crate::config::NATIVE_URL),
+        _ => (None, configured),
+    }
+}
+
+fn mirror_checksum(data: &[u8], asset: &str, key: &ed25519_dalek::VerifyingKey) -> Result<String> {
+    let mut fields = std::str::from_utf8(data)?.split_whitespace();
+    let digest = fields.next().context("missing SHA-256")?;
+    let sig: [u8; 64] = fields.next().and_then(unhex).and_then(|s| s.try_into().ok()).context("invalid signature")?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) || fields.next().is_some() {
+        bail!("invalid mirror manifest");
+    }
+    let message = format!("simfleet-native-mirror-v1\n{asset}\n{digest}\n");
+    key.verify_strict(message.as_bytes(), &ed25519_dalek::Signature::from_bytes(&sig))?;
+    Ok(digest.to_ascii_lowercase())
+}
+
+fn probe_mirror(net: &Net, base: &str, asset: &str) -> Result<String> {
+    let data = net.download_asset(&format!("{base}/{asset}.mirror"), MIRROR_PROBE, 1024, |_, _| {})?;
+    let key = unhex(MIRROR_KEY).and_then(|s| s.try_into().ok()).context("mirror key")?;
+    mirror_checksum(&data, asset, &ed25519_dalek::VerifyingKey::from_bytes(&key)?)
+}
+
+/// Check the published checksums without downloading a library.
 pub fn ours_published(net: &Net, cfg: &Config, rel: &Release) -> bool {
-    !cfg.native_engine_url.is_empty()
-        && native_variants().iter().any(|v| {
-            native_lib_names(&rel.engine, v).into_iter().any(|name| {
-                net.download(&format!("{}/engine-{}/{name}.sha256", cfg.native_engine_url.trim_end_matches('/'), rel.engine), |_, _| {})
-                    .is_ok()
-            })
+    let (mirror, origin) = native_sources(&cfg.native_engine_url);
+    if origin.is_empty() { return false; }
+    let variants = native_variants();
+    // The mirror carries the current native revision only.
+    if mirror.is_some_and(|base| variants.iter().any(|v| {
+        let asset = format!("engine-{}/{}", rel.engine, native_lib_name(&rel.engine, v));
+        probe_mirror(net, base, &asset).is_ok()
+    })) { return true; }
+    variants.iter().any(|v| {
+        native_lib_names(&rel.engine, v).into_iter().any(|name| {
+            net.download_asset(&format!("{origin}/engine-{}/{name}.sha256", rel.engine), Duration::from_secs(12), 1024, |_, _| {}).is_ok()
         })
+    })
 }
 
 /// A PUBLISHED NATIVE ENGINE for this engine id, if one exists yet
@@ -450,20 +485,42 @@ pub fn ours_published(net: &Net, cfg: &Config, rel: &Release) -> bool {
 /// (releases before the `-v3` build have only the baseline).
 pub fn fetch_native(net: &Net, cfg: &Config, ui: &Ui, rel: &Release, lib: &std::path::Path) -> bool {
     let name = lib.file_name().unwrap_or_default().to_string_lossy();
-    let base = format!("{}/engine-{}/{}", cfg.native_engine_url.trim_end_matches('/'), rel.engine, name);
-    let got = (|| -> Result<Vec<u8>> {
-        let sum = String::from_utf8(net.download(&format!("{base}.sha256"), |_, _| {})?)?;
-        let want = sum.split_whitespace().next().unwrap_or("").to_lowercase();
-        ui.log(format!("{C_INFO}[引擎]{C_END} 下载原生引擎 {name}"));
-        let b = net.download(&base, |got, total| {
-            ui.status(|s| s.note = format!("下载原生引擎 {:.1}/{:.1} MB", got as f64 / 1e6, total as f64 / 1e6))
+    let asset = format!("engine-{}/{name}", rel.engine);
+    let (mirror, origin) = native_sources(&cfg.native_engine_url);
+    if origin.is_empty() { return false; }
+    let download = |url: &str, want: &str, timeout, from: &str| -> Result<Vec<u8>> {
+        ui.log(format!("{C_INFO}[引擎]{C_END} 下载原生引擎 {name}{from}"));
+        let b = net.download_asset(url, timeout, 256 << 20, |got, total| {
+            ui.status(|s| s.note = if total == 0 {
+                format!("下载原生引擎 {:.1} MB", got as f64 / 1e6)
+            } else {
+                format!("下载原生引擎 {:.1}/{:.1} MB", got as f64 / 1e6, total as f64 / 1e6)
+            })
         })?;
         let have: String = Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect();
         if want.len() != 64 || have != want {
             bail!("sha256 不符");
         }
         Ok(b)
-    })();
+    };
+    let from_mirror = mirror.filter(|_| native_variants().iter().any(|v| name == native_lib_name(&rel.engine, v)))
+        .and_then(|base| {
+            let checksum = probe_mirror(net, base, &asset).ok()?;
+            match download(&format!("{base}/{asset}"), &checksum, Duration::from_secs(90), "（COS）") {
+                Ok(bytes) => Some(bytes),
+                Err(err) => {
+                    ui.log(format!("{C_GO}[引擎]{C_END} COS 下载失败（{err:#}），改用 GitHub"));
+                    None
+                }
+            }
+        });
+    let got = from_mirror.map(Ok).unwrap_or_else(|| {
+        let url = format!("{origin}/{asset}");
+        let sum = net.download_asset(&format!("{url}.sha256"), Duration::from_secs(12), 1024, |_, _| {})?;
+        let sum = std::str::from_utf8(&sum)?;
+        let want = sum.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        download(&url, &want, Duration::from_secs(600), "")
+    });
     ui.status(|s| s.note.clear());
     match got {
         Ok(b) => {
@@ -1022,6 +1079,21 @@ pub fn board_payload(res: &Value, ctx: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mirror_manifest_binds_checksum_to_asset() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let asset = "engine-0123456789ab/0123456789ab-sfe3-v3.dll";
+        let digest = "a".repeat(64);
+        let message = format!("simfleet-native-mirror-v1\n{asset}\n{digest}\n");
+        let sig: String = key.sign(message.as_bytes()).to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let manifest = format!("{digest}\n{sig}\n");
+        let public = key.verifying_key();
+        assert_eq!(super::mirror_checksum(manifest.as_bytes(), asset, &public).unwrap(), digest);
+        assert!(super::mirror_checksum(manifest.as_bytes(), "different.dll", &public).is_err());
+    }
+
     #[test]
     fn gpu_ownership_blocks_cpu_and_failure_resumes_at_run_zero() {
         let req=serde_json::json!({"weapon":"fulmin_prime","enemy":"corrupted_heavy_gunner","mode":"semi_auto","duration":180,"runs":1000});

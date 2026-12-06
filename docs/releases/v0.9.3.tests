@@ -1,0 +1,3 @@
+work::tests::mirror_manifest_binds_checksum_to_asset
+work::tests::native_lib_names_prefer_current_revision_then_fallback
+net::tests::road_answered_preserves_client_errors_and_retries_gateway_failures

@@ -452,7 +452,11 @@ impl Net {
     }
 
     fn download_url(&self, url: &str, progress: &mut impl FnMut(u64, u64)) -> Result<Vec<u8>> {
-        let mut resp = self.call(|a| a.get(url).config().timeout_global(Some(Duration::from_secs(600))).build().call())?;
+        self.download_asset(url, Duration::from_secs(600), 256 << 20, progress)
+    }
+
+    pub(crate) fn download_asset(&self, url: &str, timeout: Duration, limit: u64, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>> {
+        let mut resp = self.call(|a| a.get(url).config().timeout_global(Some(timeout)).build().call())?;
         if resp.status().as_u16() == 404 {
             bail!(NotFound);
         }
@@ -464,8 +468,8 @@ impl Net {
             .get("content-length")
             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
             .unwrap_or(0);
-        let mut out = Vec::with_capacity(total as usize);
-        let mut reader = resp.body_mut().with_config().limit(256 << 20).reader();
+        let mut out = Vec::with_capacity(total.min(limit).min(1 << 20) as usize);
+        let mut reader = resp.body_mut().with_config().limit(limit).reader();
         let mut buf = vec![0u8; 64 << 10];
         loop {
             let n = reader.read(&mut buf)?;

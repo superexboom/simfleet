@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Mirror verified GitHub release assets with transparent HTTP gzip."""
+
+import gzip
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+
+def read_digest(asset, data):
+    digest = hashlib.sha256(data).hexdigest()
+    if asset['digest'] != f'sha256:{digest}' or len(data) != asset['size']:
+        raise ValueError(f"GitHub asset digest or length mismatch: {asset['name']}")
+    return digest
+
+
+def signed_manifest(key, path, digest, scratch):
+    message = scratch / 'signing-input'
+    message.write_bytes(f'simfleet-native-mirror-v1\n{path}\n{digest}\n'.encode('ascii'))
+    signature = subprocess.check_output(
+        ['openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', str(key), '-in', str(message)]
+    )
+    return f'{digest}\n{signature.hex()}\n'.encode('ascii')
+
+
+def public_manifest(endpoint, prefix, path):
+    try:
+        with urlopen(f'{endpoint}/{prefix}/{path}.mirror', timeout=10) as response:
+            return response.read(1025)
+    except HTTPError as err:
+        if err.code not in (403, 404):
+            raise
+        return None
+
+
+def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key):
+    tag = f'engine-{engine}'
+    result = subprocess.run(
+        ['gh', 'api', f'repos/{repo}/releases/tags/{tag}'], capture_output=True, text=True
+    )
+    if result.returncode:
+        failure = json.loads(result.stdout or '{}')
+        if str(failure.get('status')) == '404':
+            print(f'{tag} is not published yet')
+            return
+        raise RuntimeError(f'Cannot read {tag}: {result.stderr.strip()}')
+    release = json.loads(result.stdout)
+    if release['draft']:
+        raise ValueError(f'{tag} is a draft')
+    assets = {a['name']: a for a in release['assets'] if a['state'] == 'uploaded'}
+    # Match only the current revision; publish any complete platform set.
+    stem = f'{engine}-sfe{revision}'
+    filenames = [f'{stem}-v3.dll', f'lib{stem}.so', f'lib{stem}-v3.so', f'lib{stem}.dylib']
+
+    def put(path, data, content_type, encoding=None):
+        headers = {'ContentEncoding': encoding} if encoding else {}
+        client.put_object(Bucket=bucket, Key=f'{prefix}/{path}', Body=data,
+                          ContentType=content_type, CacheControl='public, max-age=86400',
+                          EnableMD5=True, **headers)
+
+    for name in filenames:
+        names = (name, f'{name}.sha256', f'{name}.build.json')
+        if not all(asset in assets for asset in names):
+            continue
+        digest_field = assets[name]['digest'] or ''
+        if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest_field):
+            raise ValueError(f'No GitHub digest for {name}')
+        digest = digest_field.split(':')[1]
+        path = f'{tag}/{name}'
+        manifest = signed_manifest(key, path, digest, scratch)
+        if public_manifest(endpoint, prefix, path) == manifest:
+            print(f'{path} already mirrored')
+            continue
+
+        fetch = ['gh', 'release', 'download', tag, '-R', repo, '-D', str(scratch), '--clobber']
+        for item in names:
+            fetch.extend(['-p', item])
+        subprocess.run(fetch, check=True)
+        binary, checksum, build = ((scratch / item).read_bytes() for item in names)
+        for item, data in zip(names, (binary, checksum, build)):
+            read_digest(assets[item], data)
+        if checksum.split()[0].decode('ascii') != digest:
+            raise ValueError(f'Checksum sidecar does not match {name}')
+
+        started = time.monotonic()
+        compressed = gzip.compress(binary, compresslevel=6, mtime=0)
+        print(f'{name}: gzip {len(binary)} -> {len(compressed)} bytes in {time.monotonic() - started:.2f}s', flush=True)
+        put(path, compressed, 'application/octet-stream', 'gzip')
+        probe = Request(f'{endpoint}/{prefix}/{path}', headers={'Range': 'bytes=0-1', 'Accept-Encoding': 'gzip'})
+        with urlopen(probe, timeout=10) as response:
+            if response.headers.get('Content-Encoding') != 'gzip' or response.read(2) != b'\x1f\x8b':
+                raise RuntimeError(f'COS did not serve gzip for {path}')
+        put(f'{path}.sha256', checksum, 'text/plain')
+        put(f'{path}.build.json', build, 'application/json')
+        # A signed manifest makes this object eligible for client downloads.
+        put(f'{path}.mirror', manifest, 'text/plain')
+        if public_manifest(endpoint, prefix, path) != manifest:
+            raise RuntimeError(f'COS did not serve the signed manifest for {path}')
+
+
+def main():
+    from qcloud_cos import CosConfig, CosS3Client
+
+    engine = os.environ['ENGINE']
+    revision = os.environ['REVISION']
+    if not re.fullmatch(r'[0-9a-f]{12}', engine) or not re.fullmatch(r'[0-9]+', revision):
+        raise ValueError('Invalid engine or revision')
+    bucket = os.environ['COS_BUCKET']
+    region = os.environ['COS_REGION']
+    endpoint = f'https://{bucket}.cos.{region}.myqcloud.com'
+    s3 = CosS3Client(CosConfig(Region=region, SecretId=os.environ['COS_SECRET_ID'],
+                               SecretKey=os.environ['COS_SECRET_KEY'], Timeout=45))
+    with tempfile.TemporaryDirectory() as tmp:
+        scratch = Path(tmp)
+        key = scratch / 'signing-key.pem'
+        key.touch(mode=0o600)
+        key.write_text(os.environ['MIRROR_SIGNING_KEY'].strip() + '\n', encoding='ascii')
+        sync(os.environ['GITHUB_REPOSITORY'], engine, revision, s3, bucket, endpoint, 'releases', scratch, key)
+
+
+if __name__ == '__main__':
+    main()
