@@ -43,6 +43,8 @@ def public_manifest(endpoint, prefix, path):
 
 
 def put_compressed(client, bucket, key, payload):
+    from qcloud_cos import CosClientError
+
     chunk_size = 1 << 20
     upload_id = client.create_multipart_upload(
         Bucket=bucket, Key=key, ContentType='application/octet-stream',
@@ -56,11 +58,21 @@ def put_compressed(client, bucket, key, payload):
         return {'PartNumber': part, 'ETag': result['ETag']}
 
     try:
-        offsets = enumerate(range(0, len(payload), chunk_size), start=1)
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            pending = list(pool.map(upload_part, offsets))
+        offsets = list(enumerate(range(0, len(payload), chunk_size), start=1))
+        committed, retry_parts = [], []
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            requests = [(item, pool.submit(upload_part, item)) for item in offsets]
+            for item, future in requests:
+                try:
+                    committed.append(future.result())
+                except CosClientError:
+                    retry_parts.append(item)
+        if retry_parts:
+            print(f'Retrying {len(retry_parts)} unfinished parts of {key}', flush=True)
+            committed.extend(upload_part(item) for item in retry_parts)
+        committed.sort(key=lambda part: part['PartNumber'])
         client.complete_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id,
-                                         MultipartUpload={'Part': pending})
+                                         MultipartUpload={'Part': committed})
     except Exception:
         try:
             client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
@@ -93,10 +105,10 @@ def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key)
                           ContentType=content_type, CacheControl='public, max-age=86400',
                           EnableMD5=True)
 
-    for name in filenames:
+    def mirror_one(name):
         names = (name, f'{name}.sha256', f'{name}.build.json')
         if not all(asset in assets for asset in names):
-            continue
+            return
         digest_field = assets[name]['digest'] or ''
         if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest_field):
             raise ValueError(f'No GitHub digest for {name}')
@@ -104,8 +116,8 @@ def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key)
         path = f'{tag}/{name}'
         manifest = signed_manifest(key, path, digest, scratch)
         if public_manifest(endpoint, prefix, path) == manifest:
-            print(f'{path} already mirrored')
-            continue
+            print(f'{path} already mirrored', flush=True)
+            return
 
         fetch = ['gh', 'release', 'download', tag, '-R', repo, '-D', str(scratch), '--clobber']
         for item in names:
@@ -131,6 +143,17 @@ def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key)
         put(f'{path}.mirror', manifest, 'text/plain')
         if public_manifest(endpoint, prefix, path) != manifest:
             raise RuntimeError(f'COS did not serve the signed manifest for {path}')
+        print(f'{path} mirrored', flush=True)
+
+    failed = []
+    for name in filenames:
+        try:
+            mirror_one(name)
+        except Exception as error:
+            failed.append(name)
+            print(f'{name}: {type(error).__name__}: {error}', flush=True)
+    if failed:
+        raise RuntimeError(f'COS sync failed for {", ".join(failed)}')
 
 
 def main():
