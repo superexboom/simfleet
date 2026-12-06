@@ -56,6 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       engine: ${{ steps.o.outputs.engine }}
+      found: ${{ steps.c.outputs.found }}
       commit: ${{ steps.c.outputs.commit }}
       windows: ${{ steps.c.outputs.windows }}
       linux: ${{ steps.c.outputs.linux }}
@@ -370,13 +371,13 @@ jobs:
 
   mirror:
     needs: [check, publish]
-    if: always() && github.repository == 'superexboom/simfleet' && github.ref == 'refs/heads/main' && needs.publish.result == 'success'
+    if: always() && github.repository == 'superexboom/simfleet' && github.ref == 'refs/heads/main' && needs.check.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 6
     permissions:
       contents: read
     env:
-      ENGINE: ${{ needs.check.outputs.engine }}
+      ENGINE: ${{ needs.check.outputs.found }}
       REVISION: ${{ needs.check.outputs.revision }}
       COS_BUCKET: simfleet-1256076936
       COS_REGION: ap-guangzhou
