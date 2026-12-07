@@ -373,7 +373,11 @@ jobs:
     needs: [check, publish]
     if: always() && github.repository == 'superexboom/simfleet' && github.ref == 'refs/heads/main' && needs.check.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        asset: [windows-v3, linux-baseline, linux-v3, macos-arm64]
     permissions:
       contents: read
     env:
@@ -381,6 +385,7 @@ jobs:
       REVISION: ${{ needs.check.outputs.revision }}
       COS_BUCKET: simfleet-1256076936
       COS_REGION: ap-guangzhou
+      COS_ASSET: ${{ matrix.asset }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6

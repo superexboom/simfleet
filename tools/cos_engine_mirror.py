@@ -81,7 +81,7 @@ def put_compressed(client, bucket, key, payload):
         raise
 
 
-def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key):
+def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key, selected=None):
     tag = f'engine-{engine}'
     result = subprocess.run(
         ['gh', 'api', f'repos/{repo}/releases/tags/{tag}'], capture_output=True, text=True
@@ -98,7 +98,12 @@ def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key)
     assets = {a['name']: a for a in release['assets'] if a['state'] == 'uploaded'}
     # Match only the current revision; publish any complete platform set.
     stem = f'{engine}-sfe{revision}'
-    filenames = [f'{stem}-v3.dll', f'lib{stem}.so', f'lib{stem}-v3.so', f'lib{stem}.dylib']
+    filenames = {
+        'windows-v3': f'{stem}-v3.dll',
+        'linux-baseline': f'lib{stem}.so',
+        'linux-v3': f'lib{stem}-v3.so',
+        'macos-arm64': f'lib{stem}.dylib',
+    }
 
     def put(path, data, content_type):
         client.put_object(Bucket=bucket, Key=f'{prefix}/{path}', Body=data,
@@ -146,7 +151,7 @@ def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key)
         print(f'{path} mirrored', flush=True)
 
     failed = []
-    for name in filenames:
+    for name in ([filenames[selected]] if selected else filenames.values()):
         try:
             mirror_one(name)
         except Exception as error:
@@ -174,7 +179,8 @@ def main():
         key = scratch / 'signing-key.pem'
         key.touch(mode=0o600)
         key.write_text(os.environ['MIRROR_SIGNING_KEY'].strip() + '\n', encoding='ascii')
-        sync(os.environ['GITHUB_REPOSITORY'], engine, revision, s3, bucket, endpoint, 'releases', scratch, key)
+        sync(os.environ['GITHUB_REPOSITORY'], engine, revision, s3, bucket, endpoint,
+             'releases', scratch, key, os.environ.get('COS_ASSET'))
 
 
 if __name__ == '__main__':
