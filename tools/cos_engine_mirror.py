@@ -12,7 +12,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -32,10 +32,25 @@ def signed_manifest(key, path, digest, scratch):
     return f'{digest}\n{signature.hex()}\n'.encode('ascii')
 
 
+def read_public(endpoint, path, *, headers=None, limit=1025):
+    alternate = endpoint.removesuffix('.myqcloud.com') + '.tencentcos.cn'
+    for host in (endpoint, alternate, endpoint):
+        try:
+            with urlopen(Request(f'{host}/{path}', headers=headers or {}), timeout=12) as response:
+                return response.headers, response.read(limit)
+        except HTTPError as error:
+            if error.code < 500:
+                raise
+            failure = error
+        except (URLError, OSError) as error:
+            failure = error
+    raise failure
+
+
 def public_manifest(endpoint, prefix, path):
     try:
-        with urlopen(f'{endpoint}/{prefix}/{path}.mirror', timeout=10) as response:
-            return response.read(1025)
+        _, body = read_public(endpoint, f'{prefix}/{path}.mirror')
+        return body
     except HTTPError as err:
         if err.code not in (403, 404):
             raise
@@ -138,10 +153,10 @@ def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key,
         compressed = gzip.compress(binary, compresslevel=6, mtime=0)
         print(f'{name}: gzip {len(binary)} -> {len(compressed)} bytes in {time.monotonic() - started:.2f}s', flush=True)
         put_compressed(client, bucket, f'{prefix}/{path}', compressed)
-        probe = Request(f'{endpoint}/{prefix}/{path}', headers={'Range': 'bytes=0-1', 'Accept-Encoding': 'gzip'})
-        with urlopen(probe, timeout=10) as response:
-            if response.headers.get('Content-Encoding') != 'gzip' or response.read(2) != b'\x1f\x8b':
-                raise RuntimeError(f'COS did not serve gzip for {path}')
+        headers, magic = read_public(endpoint, f'{prefix}/{path}',
+                                     headers={'Range': 'bytes=0-1', 'Accept-Encoding': 'gzip'}, limit=2)
+        if headers.get('Content-Encoding') != 'gzip' or magic != b'\x1f\x8b':
+            raise RuntimeError(f'COS did not serve gzip for {path}')
         put(f'{path}.sha256', checksum, 'text/plain')
         put(f'{path}.build.json', build, 'application/json')
         # A signed manifest makes this object eligible for client downloads.
