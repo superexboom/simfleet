@@ -50,7 +50,9 @@ const PENDING_MAX: usize = 2_000;
 /// `STATES_MAX`, `REFUSED_MAX`), its body within `SYNC_BODY` (262 144
 /// characters) with room left for the rows held.
 pub const RESULTS_MAX: usize = 400;
-const RESULTS_BYTES: usize = 200_000;
+// Leave room for the held rows, including completed rows outside the batch.
+const RESULTS_BYTES: usize = 160_000;
+const HELD_MAX: usize = 1_000;
 const STATES_MAX: usize = 100;
 pub const REFUSED_MAX: usize = 50;
 
@@ -245,6 +247,36 @@ impl Journal {
             out.push(k);
         }
         out
+    }
+
+    /// Keep leases for computed rows the current request could not include.
+    pub fn renew_unsent(&self, engine: &str, sent: &[&Kept], held: &mut Vec<(String, Vec<String>)>) {
+        let mut room = HELD_MAX.saturating_sub(held.iter().map(|(_, rows)| rows.len()).sum());
+        if room == 0 || sent.len() == self.results.len() {
+            return;
+        }
+        let mut named: HashSet<String> = held.iter().flat_map(|(_, rows)| rows.iter().cloned()).collect();
+        named.extend(sent.iter().map(|k| k.question.clone()));
+        for k in self.results.iter().filter(|k| k.engine == engine) {
+            if room == 0 {
+                break;
+            }
+            let Some(lease) = k.result["lease"].as_str().filter(|s| !s.is_empty()) else { continue };
+            if !k.valid() || !named.insert(k.question.clone()) {
+                continue;
+            }
+            if let Some((_, rows)) = held.iter_mut().find(|(id, _)| id == lease) {
+                rows.push(k.question.clone());
+            } else {
+                held.push((lease.into(), vec![k.question.clone()]));
+            }
+            room -= 1;
+        }
+    }
+
+    pub fn full_batch(&self, engine: &str) -> bool {
+        self.results.len() >= RESULTS_MAX
+            && self.results.iter().filter(|k| k.engine == engine && k.valid()).nth(RESULTS_MAX - 1).is_some()
     }
 
     /// When the oldest result of `engine` was computed.
@@ -492,6 +524,24 @@ mod tests {
         assert_eq!(j.pending.len(), 1);
         assert_eq!(j.states(&json!({ "states": [{ "question": "a", "state": "confirmed" }] })), 1);
         assert!(j.pending.is_empty());
+    }
+
+    #[test]
+    fn a_capped_sync_renews_the_completed_rows_it_cannot_send() {
+        let mut journal = Journal::default();
+        for n in 0..RESULTS_MAX + 2 {
+            journal.keep(kept(&format!("{n:032x}"), "e", n as u64));
+        }
+        journal.keep(kept("old-engine-row", "old", 0));
+        assert!(journal.full_batch("e"));
+        let send = journal.to_send("e");
+        let mut held = vec![("l".into(), vec!["running".into()])];
+        journal.renew_unsent("e", &send, &mut held);
+        let request = body("v", "e", json!({}), 1, None, 0, &held, &send, &[], vec![], "");
+        assert_eq!(request["results"].as_array().unwrap().len(), RESULTS_MAX);
+        assert_eq!(request["held"], json!([{ "lease": "l", "rows": [
+            "running", format!("{RESULTS_MAX:032x}"), format!("{:032x}", RESULTS_MAX + 1)
+        ] }]));
     }
 
     #[test]

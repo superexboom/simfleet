@@ -1538,7 +1538,8 @@ impl Fleet {
             } else {
                 (self.dials.sync_low_ms + self.dials.sync_floor_ms).min(self.dials.pack8_ms)
             };
-            let flush = g.journal.oldest(&self.rel.engine).is_some_and(|at| sys::now_ms().saturating_sub(at) >= self.dials.flush_ms)
+            let flush = g.journal.full_batch(&self.rel.engine)
+                || g.journal.oldest(&self.rel.engine).is_some_and(|at| sys::now_ms().saturating_sub(at) >= self.dials.flush_ms)
                 || (g.last_sync.is_none() && !g.journal.results.is_empty());
             let renew = held > 0 && self.packs.iter().any(|p| p.group == gi && now + sync::RENEW_BEFORE >= p.until);
             let report = idle
@@ -1563,7 +1564,7 @@ impl Fleet {
         if !last && !self.claim(gi){return;}
         let engine = engine.unwrap_or_else(|| self.rel.engine.clone());
         let current = engine == self.rel.engine;
-        let held = if current { self.held_rows(gi) } else { Vec::new() };
+        let mut held = if current && !last { self.held_rows(gi) } else { Vec::new() };
         let lanes = self.id_lanes(gi);
         let consent = json!({ "v": self.cfg.consent_v, "at": self.cfg.consent_at });
         let (since, lease_max) = (sys::local_midnight_utc_hour(), self.dials.sync_lease_ms);
@@ -1577,6 +1578,9 @@ impl Fleet {
         let pace = (g.pace_ms > 0.0).then(|| (g.pace_ms.round() as u64).clamp(100, lease_max));
         let (body, results) = {
             let send = g.journal.to_send(&engine);
+            if !last {
+                g.journal.renew_unsent(&engine, &send, &mut held);
+            }
             let body = sync::body(&g.verifier, &engine, consent, lanes, pace, want, &held, &send, &refused, g.journal.ask_states(), &since);
             (body, send.iter().map(|k| k.question.clone()).collect::<Vec<_>>())
         };
@@ -1664,6 +1668,21 @@ impl Fleet {
         }
         g.refused_rows.retain(|x| !s.refused.iter().any(|q| x["question"].as_str() == Some(q.as_str())));
         let (rows, work, dropped) = g.journal.settle(&s.results, &r, sys::now_ms());
+        if dropped > 0 {
+            let reasons = r["dropped"].as_array().into_iter().flatten();
+            let mut by_reason = [0u64; 3];
+            for row in reasons {
+                let i = match row["why"].as_str() {
+                    Some("not_held") => 0,
+                    Some("stale_engine") => 1,
+                    _ => 2,
+                };
+                by_reason[i] += 1;
+            }
+            self.trace.event(json!({"event":"sync_dropped","group":gi+1,"engine":s.engine,
+                "sent":s.results.len(),"taken":rows,"dropped":dropped,
+                "not_held":by_reason[0],"stale_engine":by_reason[1],"other":by_reason[2]}));
+        }
         let confirmed = g.journal.states(&r);
         g.journal_dirty = true;
         g.done += rows;

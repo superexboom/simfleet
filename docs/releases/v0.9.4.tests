@@ -1,0 +1,2 @@
+sync::tests::a_capped_sync_renews_the_completed_rows_it_cannot_send
+sync::tests::a_result_stays_until_a_reply_names_it
