@@ -362,8 +362,11 @@ jobs:
             echo
             printf '%s' "$sums"
           } > notes.md
+          # A workflow edit can move main while a build is in flight. Its old
+          # SHA can then require workflow permissions to tag. Target the branch;
+          # the build manifest and release notes retain the actual source SHAs.
           gh release create "engine-$ENGINE" "${up[@]}" -R "$GITHUB_REPOSITORY" \
-            --title "native engine $ENGINE" --notes-file notes.md --latest=false --target "$GITHUB_SHA"
+            --title "native engine $ENGINE" --notes-file notes.md --latest=false --target "$GITHUB_REF_NAME"
       - uses: actions/checkout@v5
         if: always()
         with:
