@@ -57,7 +57,7 @@ def public_manifest(endpoint, prefix, path):
         return None
 
 
-def put_compressed(client, bucket, key, payload):
+def put_compressed(client, retry_client, bucket, key, payload):
     from qcloud_cos import CosClientError
 
     chunk_size = 1 << 20
@@ -66,9 +66,9 @@ def put_compressed(client, bucket, key, payload):
         ContentEncoding='gzip', CacheControl='public, max-age=86400',
     )['UploadId']
 
-    def upload_part(item):
+    def upload_part(item, uploader=client):
         part, offset = item
-        result = client.upload_part(Bucket=bucket, Key=key, UploadId=upload_id,
+        result = uploader.upload_part(Bucket=bucket, Key=key, UploadId=upload_id,
                                     PartNumber=part, Body=payload[offset:offset + chunk_size], EnableMD5=True)
         return {'PartNumber': part, 'ETag': result['ETag']}
 
@@ -83,8 +83,9 @@ def put_compressed(client, bucket, key, payload):
                 except CosClientError:
                     retry_parts.append(item)
         if retry_parts:
-            print(f'Retrying {len(retry_parts)} unfinished parts of {key}', flush=True)
-            committed.extend(upload_part(item) for item in retry_parts)
+            print(f'Retrying {len(retry_parts)} unfinished parts of {key} on the alternate COS domain', flush=True)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                committed.extend(pool.map(lambda item: upload_part(item, retry_client), retry_parts))
         committed.sort(key=lambda part: part['PartNumber'])
         client.complete_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id,
                                          MultipartUpload={'Part': committed})
@@ -96,7 +97,7 @@ def put_compressed(client, bucket, key, payload):
         raise
 
 
-def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key, selected=None):
+def sync(repo, engine, revision, client, retry_client, bucket, endpoint, prefix, scratch, key, selected=None):
     tag = f'engine-{engine}'
     result = subprocess.run(
         ['gh', 'api', f'repos/{repo}/releases/tags/{tag}'], capture_output=True, text=True
@@ -152,7 +153,7 @@ def sync(repo, engine, revision, client, bucket, endpoint, prefix, scratch, key,
         started = time.monotonic()
         compressed = gzip.compress(binary, compresslevel=6, mtime=0)
         print(f'{name}: gzip {len(binary)} -> {len(compressed)} bytes in {time.monotonic() - started:.2f}s', flush=True)
-        put_compressed(client, bucket, f'{prefix}/{path}', compressed)
+        put_compressed(client, retry_client, bucket, f'{prefix}/{path}', compressed)
         headers, magic = read_public(endpoint, f'{prefix}/{path}',
                                      headers={'Range': 'bytes=0-1', 'Accept-Encoding': 'gzip'}, limit=2)
         if headers.get('Content-Encoding') != 'gzip' or magic != b'\x1f\x8b':
@@ -186,15 +187,18 @@ def main():
     bucket = os.environ['COS_BUCKET']
     region = os.environ['COS_REGION']
     endpoint = f'https://{bucket}.cos.{region}.myqcloud.com'
-    config = CosConfig(Region=region, SecretId=os.environ['COS_SECRET_ID'],
-                       SecretKey=os.environ['COS_SECRET_KEY'], Timeout=20, AutoSwitchDomainOnRetry=True)
+    credentials = {'SecretId': os.environ['COS_SECRET_ID'], 'SecretKey': os.environ['COS_SECRET_KEY']}
+    config = CosConfig(Region=region, Timeout=20, AutoSwitchDomainOnRetry=True, **credentials)
     s3 = CosS3Client(config, retry=2)
+    alternate = f'{bucket}.cos.{region}.tencentcos.cn'
+    retry_config = CosConfig(Region=region, Domain=alternate, Timeout=30, **credentials)
+    retry_s3 = CosS3Client(retry_config, retry=2)
     with tempfile.TemporaryDirectory() as tmp:
         scratch = Path(tmp)
         key = scratch / 'signing-key.pem'
         key.touch(mode=0o600)
         key.write_text(os.environ['MIRROR_SIGNING_KEY'].strip() + '\n', encoding='ascii')
-        sync(os.environ['GITHUB_REPOSITORY'], engine, revision, s3, bucket, endpoint,
+        sync(os.environ['GITHUB_REPOSITORY'], engine, revision, s3, retry_s3, bucket, endpoint,
              'releases', scratch, key, os.environ.get('COS_ASSET'))
 
 
