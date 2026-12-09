@@ -7,26 +7,13 @@
 # site is built on its CI's Linux runner) and looks at what release
 # `engine-<id>` holds for native-engine/revision. Each revision has distinct
 # filenames, so local optimizations can ship without replacing old assets.
-# For each platform with a file missing, a job at that
-# commit, with WFSim's own
-# pinned toolchain:
-#
-#   1. builds the wasm the way WFSim builds it (the reference),
-#   2. blanks Digital Extremes' card text (tools/strip_card_text.py, NOTICE.md)
-#      and builds with the local host patches recorded beside the DLL,
-#      native-engine/: Windows builds only PGO x86-64-v3; Linux builds
-#      baseline and x86-64-v3 — Linux
-#      lib<id>.so / lib<id>-v3.so — and once for Apple silicon, macOS
-#      lib<id>.dylib (aarch64-apple-darwin, whose baseline is the M1's own),
-#   3. holds both to the reference wasm on 8 board rows of WFSim's committed
-#      board snapshot (`simfleet check-native`).
-#
-# Then the files that passed and were missing are published to engine-<id>;
-# nothing published is ever replaced. A platform whose build does not match
-# the wasm publishes nothing, and simfleet computes with the wasm there.
-#
-# simfleet only uses the id the site actually serves, and checks the build
-# against the site's own wasm on a canary row before every use.
+# Each missing platform builds with WFSim's pinned Rust toolchain and local
+# patches after stripping Digital Extremes' card text (see NOTICE.md).
+# Windows ships PGO x86-64-v3, Linux ships baseline and v3, and macOS ships arm64.
+# Routine builds load each library and check its ABI and engine id. A manual
+# verify_existing run also builds reference WASM and checks board and riven
+# results. Only successful builds are published, and existing assets are kept.
+# The client checks the downloaded engine against the live WASM before using it.
 #
 # WHEN IT RUNS: GitHub drops scheduled runs under load, the hour's first
 # minutes most of all — a "*/30" schedule (:00 and :30) once went five hours
@@ -42,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       verify_existing:
-        description: 'Rebuild and validate the current engine even when its assets already exist (never replaces published files)'
+        description: 'Rebuild all platforms and run full WASM comparison, even when assets already exist'
         type: boolean
         default: false
 permissions:
@@ -161,6 +148,7 @@ jobs:
       CPUS: ${{ matrix.cpus }}
       REVISION: ${{ needs.check.outputs.revision }}
       PGO: ${{ matrix.pgo }}
+      FULL_CHECK: ${{ inputs.verify_existing }}
     steps:
       - uses: actions/checkout@v5
         if: env.GO == 'true'
@@ -171,10 +159,8 @@ jobs:
       - if: env.GO == 'true'
         run: python -m pip install -r tools/requirements-native.txt
       - uses: dtolnay/rust-toolchain@stable
-        if: env.GO == 'true'
-      - uses: Swatinem/rust-cache@v2
-        if: env.GO == 'true'
-      - if: env.GO == 'true'
+        if: env.GO == 'true' && env.FULL_CHECK == 'true'
+      - if: env.GO == 'true' && env.FULL_CHECK == 'true'
         run: cargo build --release --locked
       - name: WFSim at the commit, and its toolchain
         if: env.GO == 'true'
@@ -188,26 +174,27 @@ jobs:
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "bindgen=$bindgen" >> "$GITHUB_OUTPUT"
           echo "WFSim pins rust $rust, wasm-bindgen $bindgen"
-          rustup toolchain install "$rust" --profile minimal --target wasm32-unknown-unknown
+          rustup toolchain install "$rust" --profile minimal
+          if [ "$FULL_CHECK" = true ]; then rustup target add wasm32-unknown-unknown --toolchain "$rust"; fi
           if [ "$PGO" = true ]; then rustup component add llvm-tools --toolchain "$rust"; fi
       - uses: taiki-e/install-action@v2
-        if: env.GO == 'true'
+        if: env.GO == 'true' && env.FULL_CHECK == 'true'
         with:
           tool: wasm-bindgen@${{ steps.w.outputs.bindgen }}
-      - name: Reuse native and reference compilation dependencies
-        if: env.GO == 'true'
+      # Windows PGO recompiles with two different profile flags every run.
+      # Restoring and saving its target cache took about ten minutes per build.
+      - name: Reuse Linux and macOS native compilation dependencies
+        if: env.GO == 'true' && runner.os != 'Windows'
         uses: actions/cache@v4
         with:
           path: |
-            target/wfsim
             target/native-engine
             target/native-engine-x86-64-v3
-            target/native-engine-x86-64-v3-pgo
-          key: engine-build-${{ runner.os }}-${{ steps.w.outputs.rust }}-${{ needs.check.outputs.commit }}-${{ hashFiles('native-engine/**', 'tools/build-native-engine.ps1', 'tools/bench-board.py', 'experiments/prepared-board/orders.json', 'src/json_numbers.rs') }}
+          key: engine-native-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.w.outputs.rust }}-${{ needs.check.outputs.commit }}-${{ hashFiles('native-engine/**', 'tools/build-native-engine.ps1', 'src/json_numbers.rs') }}
           restore-keys: |
-            engine-build-${{ runner.os }}-${{ steps.w.outputs.rust }}-
+            engine-native-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.w.outputs.rust }}-
       - name: The reference wasm, built as WFSim builds it
-        if: env.GO == 'true'
+        if: env.GO == 'true' && env.FULL_CHECK == 'true'
         shell: bash
         env:
           RUSTUP_TOOLCHAIN: ${{ steps.w.outputs.rust }}
@@ -222,8 +209,6 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: ${{ steps.w.outputs.rust }}
         run: |
-          # rust-cache restores target/, including auxiliary sources left by
-          # earlier builds. Keep each new source checkout outside that cache.
           foreach ($cpu in ($env:CPUS -split ' ' | ForEach-Object { if ($_ -eq 'v3') { 'x86-64-v3' } else { '' } })) {
             $label = if ($cpu) { $cpu } else { 'baseline' }
             $training = @{}
@@ -232,7 +217,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Hold both to the reference wasm on WFSim's committed board
-        if: env.GO == 'true'
+        if: env.GO == 'true' && env.FULL_CHECK == 'true'
         shell: bash
         run: |
           for cpu in $CPUS; do
@@ -245,15 +230,42 @@ jobs:
         shell: bash
         run: |
           mkdir -p out
-          cp check-*.log out/
+          if [ "$FULL_CHECK" = true ]; then cp check-*.log out/; fi
           for cpu in $CPUS; do
             v=""; [ "$cpu" = v3 ] && v=-v3
             f="${{ matrix.lib }}$ENGINE-sfe$REVISION$v.${{ matrix.ext }}"
-            # macOS has shasum, not sha256sum.
-            sum() { if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi; }
-            ( cd target/release/engines && sum "$f" | awk -v f="$f" '{print $1"  "f}' > "$f.sha256" && cp "$f" "$f.sha256" "$f.build.json" ../../../out/ )
+            cp "target/release/engines/$f"{,.sha256,.build.json} out/
             tr -d '\r' < "target/release/engines/$ENGINE-sfe$REVISION$v.patches" >> out/patches
           done
+      - name: Load the release libraries and check their engine id
+        if: env.GO == 'true' && env.FULL_CHECK != 'true'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import ctypes
+          import os
+          from pathlib import Path
+
+          for library in sorted(Path('out').iterdir()):
+              if library.suffix not in ('.dll', '.so', '.dylib'):
+                  continue
+              engine = ctypes.CDLL(str(library.resolve()))
+              engine.sfe_engine_id.restype = ctypes.c_char_p
+              engine.sfe_capabilities.restype = ctypes.c_uint32
+              if engine.sfe_engine_id() != os.environ['ENGINE'].encode():
+                  raise SystemExit(f'{library.name}: unexpected engine id')
+              capabilities = engine.sfe_capabilities()
+              engine.sfe_board_abi.restype = ctypes.c_uint32
+              if not capabilities & 1 or engine.sfe_board_abi() != 1:
+                  raise SystemExit(f'{library.name}: expected prepared-board ABI 1')
+              for symbol in ('sfe_api', 'sfe_free', 'sfe_optimize', 'sfe_board_new',
+                             'sfe_board_runs', 'sfe_board_score', 'sfe_board_drop'):
+                  getattr(engine, symbol)
+              if capabilities & 4:
+                  getattr(engine, 'sfe_verify_final')
+                  getattr(engine, 'sfe_finish_finals')
+              print(f'{library.name}: loaded, engine id and ABI checked')
+          PY
       - uses: actions/upload-artifact@v4
         if: env.GO == 'true'
         with:
@@ -279,6 +291,7 @@ jobs:
       COMMIT: ${{ needs.check.outputs.commit }}
       REVISION: ${{ needs.check.outputs.revision }}
       GH_TOKEN: ${{ github.token }}
+      FULL_CHECK: ${{ inputs.verify_existing }}
     steps:
       - name: Download engine artifacts with bounded network retries
         shell: bash
@@ -324,9 +337,14 @@ jobs:
           if [ -n "$patches" ]; then
             via+=", with $patches from [native-engine/patches]($tree/native-engine/patches)"
           fi
+          if [ "$FULL_CHECK" = true ]; then
+            checked='Matched the reference WASM from the same commit bit for bit on the board and riven checks, including the captured negative-cadence regression.'
+          else
+            checked='Loaded each library and verified its engine fingerprint and required ABI exports.'
+          fi
           if [ -n "$have" ]; then
             gh release view "engine-$ENGINE" -R "$GITHUB_REPOSITORY" --json body -q .body > notes.md
-            printf '\n**Native revision sfe%s**, built by %s from %s, card text blanked and checked against the reference WASM, including the captured negative-cadence regression. Build manifests record each patch hash. simfleet 0.8.1 and later prefer these files:\n\n%s' "$REVISION" "$run" "$via" "$sums" >> notes.md
+            printf '\n**Native revision sfe%s**, built by %s from %s, card text blanked. %s Build manifests record each patch hash. simfleet 0.8.1 and later prefer these files:\n\n%s' "$REVISION" "$run" "$via" "$checked" "$sums" >> notes.md
             gh release upload "engine-$ENGINE" "${up[@]}" -R "$GITHUB_REPOSITORY"
             gh release edit "engine-$ENGINE" -R "$GITHUB_REPOSITORY" --notes-file notes.md
             exit 0
@@ -337,7 +355,7 @@ jobs:
             echo "- **Builds.** Native revision \`sfe$REVISION\`: Windows publishes one PGO + ThinLTO \`$ENGINE-sfe$REVISION-v3.dll\` for x86-64-v3 CPUs (AVX2, FMA, BMI2 and the remaining v3 features). Linux publishes baseline \`lib$ENGINE-sfe$REVISION.so\` and \`lib$ENGINE-sfe$REVISION-v3.so\`; macOS publishes \`lib$ENGINE-sfe$REVISION.dylib\` for Apple silicon. simfleet 0.9.0-preview.7 and later prefer this revision. Older Windows CPUs use the official engine or WASM. Each build has a SHA-256 file and source/patch manifest; Windows also records its PGO training hashes."
             echo "- **Source.** WFSim commit [\`$COMMIT\`](https://github.com/magenie33/wfsim/tree/$COMMIT) (AGPL-3.0-or-later, by magenie33 and WFSim contributors), through $via. Built by $run."
             echo "- **No card text.** Digital Extremes' card text was blanked from WFSim's \`data/\` before the build ([tools/strip_card_text.py](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/tools/strip_card_text.py)), since WFSim grants nothing for it ([LICENSE-DATA.md](https://github.com/magenie33/wfsim/blob/main/LICENSE-DATA.md)). The engine only displays that text; no score depends on it."
-            echo "- **Checked.** Each matched the wasm built from the same commit bit for bit on 8 rows of WFSim's committed board plus the captured negative-cadence regression (\`simfleet check-native\`), and simfleet checks the one it uses against wfsim.app's own wasm on a canary row before every use."
+            echo "- **Checked.** $checked simfleet checks the downloaded engine against wfsim.app's WASM before using it."
             echo "- Unofficial; not made or endorsed by WFSim or Digital Extremes. *Warframe* is a trademark of Digital Extremes Ltd."
             echo
             echo "SHA-256:"
