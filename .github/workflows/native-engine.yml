@@ -32,6 +32,10 @@ on:
         description: 'Rebuild all platforms and run full WASM comparison, even when assets already exist'
         type: boolean
         default: false
+      mirror_on_macos:
+        description: 'Use macOS runners to retry COS uploads through a different network'
+        type: boolean
+        default: false
 permissions:
   contents: write
   actions: write
@@ -393,7 +397,7 @@ jobs:
   mirror:
     needs: [check, publish]
     if: always() && github.repository == 'superexboom/simfleet' && github.ref == 'refs/heads/main' && needs.check.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.mirror_on_macos && 'macos-15' || 'ubuntu-latest' }}
     timeout-minutes: 8
     strategy:
       fail-fast: false
@@ -422,6 +426,9 @@ jobs:
           if [ -z "$MIRROR_SIGNING_KEY" ] || [ -z "$COS_SECRET_ID" ] || [ -z "$COS_SECRET_KEY" ]; then
             echo '::warning::COS mirroring is waiting for repository credentials'
             exit 0
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            export PATH="$(brew --prefix openssl@3)/bin:$PATH"
           fi
           python -m pip install cos-python-sdk-v5==1.9.46
           python tools/cos_engine_mirror.py
