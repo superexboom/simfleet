@@ -4,6 +4,7 @@
 
 import gzip
 import hashlib
+from io import BytesIO
 import json
 import os
 import re
@@ -68,8 +69,10 @@ def put_compressed(client, retry_client, bucket, key, payload):
 
     def upload_part(item, uploader=client):
         part, offset = item
-        result = uploader.upload_part(Bucket=bucket, Key=key, UploadId=upload_id,
-                                    PartNumber=part, Body=payload[offset:offset + chunk_size], EnableMD5=True)
+        # A seekable stream lets HTTP write in blocks and rewind on SDK retry.
+        with BytesIO(payload[offset:offset + chunk_size]) as body:
+            result = uploader.upload_part(Bucket=bucket, Key=key, UploadId=upload_id,
+                                          PartNumber=part, Body=body, EnableMD5=True)
         return {'PartNumber': part, 'ETag': result['ETag']}
 
     try:
