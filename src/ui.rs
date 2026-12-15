@@ -107,6 +107,7 @@ pub struct Status {
     pub confirmed: u64,
     pub waiting: u64,
     pub board_states: (u64, u64),
+    pub board_tracking: Option<(u64, u64)>,
     pub riven_states: (u64, u64),
     pub device_points: Option<u64>,
     pub today_points: Option<u64>,
@@ -1251,7 +1252,7 @@ fn side(c: &mut Canvas, x: usize, y: usize, w: usize, h: usize, f: &Frame) {
     header(c, x, yy, w, " 贡献 ", "近10活跃分", HDR);
     yy += 1;
     let mut rows: Vec<(&str, String, String)> = vec![
-        ("本次", format!("{} 分", pts(points(s.session_work))), format!("  {} 个任务", group(s.session_tasks))),
+        ("本次", format!("{} 分", pts(points(s.session_work))), format!("  收下 {} 行", group(s.session_tasks))),
         ("速度", format!("{rate:.1} 分/分钟"), format!("  均 {avg:.1} · {}",s.efficiency[0].state())),
         ("CPU速", format!("{:.1} 分/分钟",s.efficiency[1].rates(Instant::now()).0), format!("  {}",s.efficiency[1].state())),
     ];
@@ -1276,7 +1277,18 @@ fn side(c: &mut Canvas, x: usize, y: usize, w: usize, h: usize, f: &Frame) {
             }
         }
     }
-    if s.confirmed + s.waiting > 0 {
+    if let Some((untracked, gone)) = s.board_tracking {
+        let (confirmed, pending) = s.board_states;
+        if confirmed > 0 || pending > 0 {
+            rows.push(("榜单", format!("已确认 {}", group(confirmed)), format!("  待查 {}", group(pending))));
+        }
+        if untracked > 0 || gone > 0 {
+            rows.push(("回执", format!("本地停查 {}", group(untracked)), format!("  失效 {}", group(gone))));
+        }
+        if s.riven_states != (0, 0) {
+            rows.push(("紫卡", format!("已确认 {}", s.riven_states.0), format!("  待查 {}", s.riven_states.1)));
+        }
+    } else if s.confirmed + s.waiting > 0 {
         rows.push(("确认", format!("{}", s.confirmed), format!(" 已确认  {} 待确认", s.waiting)));
     }
     for (l, val, rest) in rows {

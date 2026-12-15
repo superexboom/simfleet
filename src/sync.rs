@@ -45,11 +45,14 @@ pub const RENEW_BEFORE: Duration = Duration::from_secs(120);
 /// still unsettled after `PENDING_KEEP_MS` (`RESULT_KEEP_MS`, `PENDING_KEEP_MS`).
 const RESULT_KEEP_MS: u64 = 24 * 3_600_000;
 const PENDING_KEEP_MS: u64 = 3 * 24 * 3_600_000;
-const PENDING_MAX: usize = 2_000;
+// Keep roughly an hour of receipts on fast devices. Never shrink a live
+// window just because the next row happened to take longer.
+const PENDING_MIN: usize = 8_192;
+const PENDING_MAX: usize = 32_768;
 /// WHAT ONE SYNC CARRIES AT MOST (worker/sync.js `SYNC_RESULTS_MAX`,
 /// `STATES_MAX`, `REFUSED_MAX`), its body within `SYNC_BODY` (262 144
 /// characters) with room left for the rows held.
-pub const RESULTS_MAX: usize = 400;
+pub const RESULTS_MAX: usize = 500;
 // Leave room for the held rows, including completed rows outside the batch.
 const RESULTS_BYTES: usize = 160_000;
 const HELD_MAX: usize = 1_000;
@@ -147,14 +150,28 @@ pub struct Pending {
     pub at: u64,
 }
 
-/// WHAT AN ID KEEPS, one file an id under `kept/` beside the config.
+/// Updated only at sync boundaries, independently of the per-second result journal.
+#[derive(Serialize, Deserialize, Default, Debug)]
+#[serde(default)]
+pub struct Tracking {
+    pub pending: Vec<Pending>,
+    pub confirmed: u64,
+    pub untracked: u64,
+    pub gone: u64,
+    check_from: usize,
+    check_end: usize,
+    #[serde(skip)]
+    dirty: bool,
+}
+
 #[derive(Serialize, Deserialize, Default, Debug)]
 pub struct Journal {
     pub verifier: String,
     #[serde(default)]
     pub results: Vec<Kept>,
-    #[serde(default)]
-    pub pending: Vec<Pending>,
+    // Legacy journals had pending at the top level.
+    #[serde(flatten, skip_serializing)]
+    pub tracking: Tracking,
     /// The id's pace as it last was (fleet.rs `Group::pace_ms`): a restart's
     /// first sync says it, and is handed a pack its size — not `pack_first`
     /// rows and "come back in eight minutes".
@@ -173,13 +190,40 @@ impl Journal {
         dir.join("kept").join(format!("{}.json", verifier.get(..12).unwrap_or(verifier)))
     }
 
-    /// The id's journal as it was left (empty when there is none), with the
-    /// results kept too long let go.
-    pub fn load(dir: &Path, verifier: &str) -> Journal {
+    fn read_results(dir: &Path, verifier: &str) -> Journal {
         let read = std::fs::read(Self::path(dir, verifier)).ok().and_then(|b| serde_json::from_slice::<Journal>(&b).ok());
-        let mut j = read.filter(|j| j.verifier == verifier).unwrap_or_else(|| Journal { verifier: verifier.into(), ..Default::default() });
+        read.filter(|j| j.verifier == verifier).unwrap_or_else(|| Journal { verifier: verifier.into(), ..Default::default() })
+    }
+
+    pub fn needs_upload(dir: &Path, verifier: &str) -> bool {
+        let now = crate::sys::now_ms();
+        Self::read_results(dir, verifier).results.iter().any(|k| now.saturating_sub(k.at) <= RESULT_KEEP_MS)
+    }
+
+    pub fn load(dir: &Path, verifier: &str) -> Journal {
+        let mut j = Self::read_results(dir, verifier);
+        let path = Self::tracking_path(dir, verifier);
+        if let Some((_, mut tracking)) = std::fs::read(path).ok()
+            .and_then(|b| serde_json::from_slice::<(String, Tracking)>(&b).ok())
+            .filter(|(id, _)| id == verifier)
+        {
+            // Recover after a downgrade or interruption during migration.
+            if !j.tracking.pending.is_empty() {
+                let ids: HashSet<_> = tracking.pending.iter().map(|p| p.question.as_str()).collect();
+                j.tracking.pending.retain(|p| !ids.contains(p.question.as_str()));
+                tracking.pending.append(&mut j.tracking.pending);
+                tracking.dirty = true;
+            }
+            j.tracking = tracking;
+        } else if !j.tracking.pending.is_empty() {
+            j.tracking.dirty = true;
+        }
         j.prune(crate::sys::now_ms());
         j
+    }
+
+    fn tracking_path(dir: &Path, verifier: &str) -> PathBuf {
+        dir.join("kept").join("tracking").join(Self::path(dir, verifier).file_name().unwrap())
     }
 
     /// Preserve invalid answers outside the submission journal. Never clamp
@@ -198,10 +242,22 @@ impl Journal {
         Ok(count)
     }
 
-    /// Written whole, through a file beside it; an empty journal leaves no file.
+    pub fn save_tracking(&mut self, dir: &Path) -> std::io::Result<()> {
+        if self.tracking.dirty {
+            let path = Self::tracking_path(dir, &self.verifier);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec(&(&self.verifier, &self.tracking))?)?;
+            std::fs::rename(&tmp, path)?;
+            self.tracking.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// The main journal must remain writable even if the tracking folder is unavailable.
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         let p = Self::path(dir, &self.verifier);
-        if self.results.is_empty() && self.pending.is_empty() && self.pace_ms <= 0.0 {
+        if self.results.is_empty() && self.pace_ms <= 0.0 && !self.tracking.dirty {
             return match std::fs::remove_file(&p) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
@@ -211,7 +267,14 @@ impl Journal {
             std::fs::create_dir_all(d)?;
         }
         let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        // Preserve the legacy copy if saving the separate history failed.
+        if self.tracking.dirty {
+            let mut data = serde_json::to_value(self)?;
+            data["pending"] = serde_json::to_value(&self.tracking.pending)?;
+            std::fs::write(&tmp, serde_json::to_vec(&data)?)?;
+        } else {
+            std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        }
         std::fs::rename(&tmp, &p)
     }
 
@@ -220,14 +283,93 @@ impl Journal {
     pub fn prune(&mut self, now: u64) -> usize {
         let before = self.results.len();
         self.results.retain(|k| now.saturating_sub(k.at) <= RESULT_KEEP_MS);
-        self.pending.retain(|p| now.saturating_sub(p.at) <= PENDING_KEEP_MS);
-        if self.pending.len() > PENDING_MAX {
-            let over = self.pending.len() - PENDING_MAX;
-            self.pending.drain(..over);
-        }
+        let tracked = self.tracking.pending.len();
+        self.tracking.retain_pending(|p| now.saturating_sub(p.at) <= PENDING_KEEP_MS);
+        self.tracking.trim_pending(PENDING_MAX);
+        let expired = tracked - self.tracking.pending.len();
+        self.tracking.untracked += expired as u64;
+        self.tracking.dirty |= expired > 0;
         before - self.results.len()
     }
+}
 
+impl Tracking {
+    pub fn dirty(&self) -> bool { self.dirty }
+
+    // Snapshot each sweep so a stream of new answers cannot move its end.
+    // Reserve some lookups for fresh receipts while sweeping an old backlog.
+    pub fn ask_states(&mut self) -> Vec<String> {
+        let n = self.pending.len();
+        if n == 0 { return Vec::new(); }
+        if self.check_from >= self.check_end || self.check_end > n {
+            self.check_from = 0;
+            self.check_end = n;
+        }
+        let first = self.check_from;
+        let reserve = if n > STATES_MAX { STATES_MAX / 5 } else { 0 };
+        let end = self.check_end.min(first + STATES_MAX - reserve);
+        let mut out: Vec<_> = self.pending[first..end].iter().map(|p| p.question.clone()).collect();
+        self.check_from = end;
+        self.dirty = true;
+        out.extend(self.pending.iter().enumerate().rev()
+            .filter(|(i, _)| !(first..end).contains(i))
+            .take(STATES_MAX - out.len()).map(|(_, p)| p.question.clone()));
+        out
+    }
+
+    /// Only terminal states for questions we still track count, once per question.
+    pub fn states(&mut self, r: &Value) -> u64 {
+        let mut confirmed = HashSet::new();
+        let mut gone = HashSet::new();
+        for s in r["states"].as_array().into_iter().flatten() {
+            let Some(q) = s["question"].as_str() else { continue };
+            match s["state"].as_str() {
+                Some("confirmed") => { confirmed.insert(q); }
+                Some("gone") => { gone.insert(q); }
+                _ => {}
+            }
+        }
+        if confirmed.is_empty() && gone.is_empty() { return 0; }
+        let (mut accepted, mut removed) = (0, 0);
+        self.retain_pending(|p| {
+            if confirmed.contains(p.question.as_str()) { accepted += 1; }
+            else if gone.contains(p.question.as_str()) { removed += 1; }
+            else { return true; }
+            false
+        });
+        self.confirmed += accepted;
+        self.gone += removed;
+        self.dirty |= accepted + removed > 0;
+        accepted
+    }
+
+    fn trim_pending(&mut self, limit: usize) {
+        let over = self.pending.len().saturating_sub(limit);
+        if over > 0 {
+            self.pending.drain(..over);
+            self.check_from = self.check_from.saturating_sub(over);
+            self.check_end = self.check_end.saturating_sub(over);
+        }
+    }
+
+    // Keep the cursor on the same next question when receipts disappear.
+    fn retain_pending(&mut self, mut keep: impl FnMut(&Pending) -> bool) {
+        let (mut index, mut start, mut end) = (0, 0, 0);
+        self.pending.retain(|p| {
+            let stays = keep(p);
+            if stays {
+                start += usize::from(index < self.check_from);
+                end += usize::from(index < self.check_end);
+            }
+            index += 1;
+            stays
+        });
+        self.check_from = start;
+        self.check_end = end;
+    }
+}
+
+impl Journal {
     pub fn keep(&mut self, k: Kept) {
         self.results.retain(|x| x.question != k.question);
         self.results.push(k);
@@ -309,38 +451,24 @@ impl Journal {
         };
         let (taken, dropped) = (named("taken", None), named("dropped", Some("question")));
         let (mut rows, mut work) = (0, 0);
+        let tracking = &mut self.tracking;
+        let per_hour = if self.pace_ms > 0.0 { (3_600_000.0 / self.pace_ms) as usize } else { 0 };
+        let limit = per_hour.max(tracking.pending.len()).clamp(PENDING_MIN, PENDING_MAX);
+        if !taken.is_empty() {
+            tracking.retain_pending(|p| !taken.contains(&p.question));
+            tracking.dirty = true;
+        }
         for k in self.results.iter().filter(|k| taken.contains(&k.question)) {
             rows += 1;
             work += k.work;
-            self.pending.retain(|p| p.question != k.question);
-            self.pending.push(Pending { question: k.question.clone(), work: k.work, at: now });
+            tracking.pending.push(Pending { question: k.question.clone(), work: k.work, at: now });
         }
+        let tracked = tracking.pending.len();
+        tracking.trim_pending(limit);
+        tracking.untracked += (tracked - tracking.pending.len()) as u64;
         let gone = self.results.iter().filter(|k| dropped.contains(&k.question) && !taken.contains(&k.question)).count() as u64;
         self.results.retain(|k| !taken.contains(&k.question) && !dropped.contains(&k.question));
         (rows, work, gone)
-    }
-
-    /// WHERE TAKEN RESULTS STAND (`states`): one confirmed, or gone, is let
-    /// go. Returns how many were confirmed.
-    pub fn states(&mut self, r: &Value) -> u64 {
-        let mut settled = HashSet::new();
-        let mut confirmed = 0;
-        for s in r["states"].as_array().into_iter().flatten() {
-            let (Some(q), Some(st)) = (s["question"].as_str(), s["state"].as_str()) else { continue };
-            if st == "confirmed" || st == "gone" {
-                confirmed += u64::from(st == "confirmed" && self.pending.iter().any(|p| p.question == q));
-                settled.insert(q.to_string());
-            }
-        }
-        self.pending.retain(|p| !settled.contains(&p.question));
-        confirmed
-    }
-
-    /// The questions a sync asks after: the oldest taken ones.
-    pub fn ask_states(&self) -> Vec<String> {
-        let mut p: Vec<&Pending> = self.pending.iter().collect();
-        p.sort_by_key(|x| x.at);
-        p.into_iter().take(STATES_MAX).map(|x| x.question.clone()).collect()
     }
 
     pub fn kept_work(&self) -> u64 {
@@ -517,13 +645,16 @@ mod tests {
         assert_eq!(j.settle(&sent, &r, 10), (1, 1_000, 1));
         let left: Vec<&str> = j.results.iter().map(|k| k.question.as_str()).collect();
         assert_eq!(left, ["c", "d"]);
-        assert_eq!(j.ask_states(), ["a"]);
+        assert_eq!(j.tracking.ask_states(), ["a"]);
         assert_eq!(j.other_engine("e1").as_deref(), Some("e0"));
         // A state: confirmed is counted and let go; waiting stays.
-        assert_eq!(j.states(&json!({ "states": [{ "question": "a", "state": "waiting" }] })), 0);
-        assert_eq!(j.pending.len(), 1);
-        assert_eq!(j.states(&json!({ "states": [{ "question": "a", "state": "confirmed" }] })), 1);
-        assert!(j.pending.is_empty());
+        assert_eq!(j.tracking.states(&json!({ "states": [{ "question": "a", "state": "waiting" }] })), 0);
+        assert_eq!(j.tracking.pending.len(), 1);
+        let reply = json!({"states":[{"question":"a","state":"confirmed"},{"question":"a","state":"confirmed"}]});
+        assert_eq!(j.tracking.states(&reply), 1);
+        assert_eq!(j.tracking.states(&reply), 0);
+        assert_eq!(j.tracking.confirmed, 1);
+        assert!(j.tracking.pending.is_empty());
     }
 
     #[test]
@@ -538,10 +669,22 @@ mod tests {
         let mut held = vec![("l".into(), vec!["running".into()])];
         journal.renew_unsent("e", &send, &mut held);
         let request = body("v", "e", json!({}), 1, None, 0, &held, &send, &[], vec![], "");
-        assert_eq!(request["results"].as_array().unwrap().len(), RESULTS_MAX);
+        assert_eq!(request["results"].as_array().unwrap().len(), 500);
         assert_eq!(request["held"], json!([{ "lease": "l", "rows": [
             "running", format!("{RESULTS_MAX:032x}"), format!("{:032x}", RESULTS_MAX + 1)
         ] }]));
+        let sent: Vec<_> = send.iter().map(|k| k.question.clone()).collect();
+        journal.tracking.pending = (0..2400).map(|i| Pending { question:format!("old-{i}"), work:1, at:1 }).collect();
+        journal.prune(2);
+        assert_eq!(journal.settle(&sent, &json!({"taken":sent}), 2).0, 500);
+        assert_eq!(journal.tracking.pending.len(), 2900);
+        assert_eq!(journal.tracking.untracked, 0);
+        let first = journal.tracking.ask_states();
+        assert_eq!(first.len(), 100);
+        assert!(first.contains(&sent[499]));
+        let second = journal.tracking.ask_states();
+        assert!(second.contains(&"old-100".to_owned()));
+        assert_ne!(first[0], second[0]);
     }
 
     #[test]
@@ -579,6 +722,18 @@ mod tests {
         j.pace_ms = 0.0;
         j.save(&dir).unwrap();
         assert!(!Journal::path(&dir, &v).exists());
+        let now = crate::sys::now_ms();
+        let legacy: Vec<_> = (0..180).map(|n| json!({"question":n.to_string(),"at":now,"work":1})).collect();
+        std::fs::write(Journal::path(&dir, &v), json!({"verifier":v,"pending":legacy}).to_string()).unwrap();
+        let mut j = Journal::load(&dir, &v);
+        assert_eq!(j.tracking.ask_states().len(),100);
+        j.tracking.states(&json!({"states":[{"question":"1","state":"confirmed"},{"question":"3","state":"gone"}]}));
+        j.save_tracking(&dir).unwrap();
+        j.save(&dir).unwrap();
+        let mut back = Journal::load(&dir, &v);
+        assert_eq!((back.tracking.confirmed,back.tracking.gone,back.tracking.pending.len()),(1,1,178));
+        assert_eq!(back.tracking.ask_states()[0],"80");
+        assert!(!Journal::needs_upload(&dir,&v));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

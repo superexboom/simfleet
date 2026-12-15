@@ -1,0 +1,4 @@
+placement::tests::three_wide_slots_each_use_two_local_board_rows
+placement::tests::wide_slots_span_cache_domains_without_borrowing_idle_partitions
+sync::tests::a_capped_sync_renews_the_completed_rows_it_cannot_send
+sync::tests::a_journal_reads_back

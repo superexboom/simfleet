@@ -838,9 +838,10 @@ impl BoardRun {
         let request:Value=serde_json::from_str(&self.req_s).ok()?;
         crate::gpu::eligible(&request,&self.ruler).then(||crate::gpu::Input{id,request,ruler:self.ruler.clone(),private_kib:192,probe:false})
     }
-    pub fn job_on(&mut self, tag: u64, lanes: usize, lane: usize, remote: bool) -> Option<Call> {
+    pub fn job_on(&mut self, tag: u64, range: std::ops::Range<usize>, lane: usize, remote: bool) -> Option<Call> {
+        if self.home.is_some_and(|h| !range.contains(&h)) { self.home = None; }
         if !remote && self.home.is_some_and(|h| !crate::placement::same_domain(h,lane)) { return None; }
-        let share = if remote { lanes } else { crate::placement::domain_lanes(lane,lanes) };
+        let share = if remote { range.len() } else { crate::placement::domain_lanes(lane,range) };
         let call = self.job(tag,share)?;
         self.home.get_or_insert(lane);
         Some(call)

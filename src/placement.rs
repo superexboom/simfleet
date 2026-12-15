@@ -104,18 +104,17 @@ fn plan(t: &Topology, cfg: &Config) -> Result<Option<Plan>> {
     let offset = cfg.cpu_offset % cpus.len();
     cpus.rotate_left(offset);
     let (cpus, slots) = if cfg.slot_threads > 0 {
-        partition_cpus(cpus, cfg.slot_threads, mode)
+        partition_cpus(cpus, cfg.slot_threads)
     } else { (cpus, Vec::new()) };
     Ok(Some(Plan { cpus, mode: mode.into(), slots }))
 }
 
-/// Pack physical-core bundles within a locality domain. Distribute each
-/// class across slots before the next class; SMT siblings travel together
-/// unless an odd slot limit leaves only single-thread holes.
-fn partition_cpus(cpus: Vec<Cpu>, limit: usize, mode: &str) -> (Vec<Cpu>, Vec<Range<usize>>) {
-    let mut domains: Vec<((u32,u64), Vec<Vec<Cpu>>)> = Vec::new();
+/// A slot can span adjacent LLCs and processor groups on the same node.
+/// Keep the cache preference established by plan() and reunite SMT siblings.
+fn partition_cpus(cpus: Vec<Cpu>, limit: usize) -> (Vec<Cpu>, Vec<Range<usize>>) {
+    let mut domains: Vec<(u32, Vec<Vec<Cpu>>)> = Vec::new();
     for cpu in cpus {
-        let domain=(cpu.numa,if mode=="numa" {0} else {(u64::from(cpu.group)<<32)|u64::from(cpu.llc)});
+        let domain=cpu.numa;
         let d=domains.iter().position(|(key,_)|*key==domain).unwrap_or_else(||{domains.push((domain,Vec::new()));domains.len()-1});
         let cores=&mut domains[d].1;
         if let Some(core)=cores.iter_mut().find(|v|v[0].group==cpu.group && v[0].core==cpu.core) {core.push(cpu);}
@@ -124,6 +123,16 @@ fn partition_cpus(cpus: Vec<Cpu>, limit: usize, mode: &str) -> (Vec<Cpu>, Vec<Ra
     let (mut ordered,mut slots)=(Vec::new(),Vec::new());
     for (_, mut cores) in domains {
         for core in &mut cores {core.sort_by_key(|c|c.index);}
+        // Striping identical cores across all slots would spread every row
+        // over every LLC. A contiguous cut splits SMT only at odd boundaries.
+        if cores.iter().all(|c| c[0].class == cores[0][0].class && c.len() == cores[0].len()) {
+            let start = ordered.len();
+            ordered.extend(cores.into_iter().flatten());
+            let end = ordered.len();
+            slots.extend((start..end).step_by(limit).map(|i| i..i.saturating_add(limit).min(end)));
+            continue;
+        }
+        // On heterogeneous cores balance classes, then fill single-thread holes.
         let total=cores.iter().map(Vec::len).sum::<usize>();
         let n=total.div_ceil(limit.max(1));
         let capacities:Vec<_>=(0..n).map(|i|limit.min(total-i*limit)).collect();
@@ -165,6 +174,9 @@ impl Slots {
     }
     pub fn allows(&self,group:usize,lane:usize)->bool {self.range(group).contains(&lane)}
     pub fn width(&self,group:usize)->usize {self.range(group).len()}
+    pub fn can_start(&self, group: usize, free: &[bool], used: usize) -> bool {
+        free[group % self.count()] && used < self.width(group)
+    }
     pub fn bank(&self,lane:usize)->usize {self.ranges.iter().position(|r|r.contains(&lane)).unwrap_or(0)}
     pub fn partitioned(&self)->bool {!self.shared}
 }
@@ -217,19 +229,21 @@ pub fn process_default(lanes: usize) {
     let ids: Vec<u32> = p.cpus.iter().take(lanes).map(|c| c.id).collect();
     crate::affinity::set_process_cpus(&ids);
 }
-pub fn domain(lane: usize) -> Option<(u32, u64)> {
-    let p = PLAN.get()?.as_ref()?;
-    let c = p.cpus.get(lane)?;
-    Some((c.numa, if p.mode == "numa" { 0 } else { (u64::from(c.group) << 32) | u64::from(c.llc) }))
-}
 pub fn same_domain(a: usize, b: usize) -> bool {
-    domain(a) == domain(b)
+    let Some(p) = PLAN.get().and_then(Option::as_ref) else { return true };
+    lane_domain(p, a) == lane_domain(p, b)
 }
-pub fn domain_lanes(lane: usize, budget: usize) -> usize {
-    if !active() {
-        return budget;
-    }
-    (0..budget).filter(|&l| same_domain(l, lane)).count().max(1)
+fn lane_domain(p: &Plan, lane: usize) -> Option<(u32, u16, u32)> {
+    let c = p.cpus.get(lane)?;
+    Some(if p.mode == "numa" { (c.numa, 0, 0) } else { (c.numa, c.group, c.llc) })
+}
+fn local_width(p: &Plan, lane: usize, range: Range<usize>) -> usize {
+    let key = lane_domain(p, lane);
+    range.filter(|&l| lane_domain(p, l) == key).count().max(1)
+}
+pub fn domain_lanes(lane: usize, range: Range<usize>) -> usize {
+    let Some(p) = PLAN.get().and_then(Option::as_ref) else { return range.len() };
+    local_width(p, lane, range)
 }
 pub fn apply_lane(lane: usize) -> bool {
     let Some(p) = PLAN.get().and_then(Option::as_ref) else { return false };
@@ -397,6 +411,50 @@ mod tests {
         assert_eq!(reduced.width(1),1);
         assert!(!reduced.allows(0,10));
         assert!(reduced.allows(1,10));
+    }
+    #[test]
+    fn three_wide_slots_each_use_two_local_board_rows() {
+        let mut t = chip(3, 32);
+        for c in &mut t.cpus {
+            c.numa = 0;
+            c.llc = c.index / 32;
+        }
+        let mut cfg = Config::fresh(192);
+        cfg.slot_threads = 64;
+        let p = plan(&t, &cfg).unwrap().unwrap();
+        assert_eq!(p.slots, [0..64, 64..128, 128..192]);
+        for r in &p.slots {
+            assert_ne!(lane_domain(&p, r.start), lane_domain(&p, r.end-1));
+            assert_eq!(local_width(&p, r.start, r.clone()), 32);
+            assert_eq!(local_width(&p, r.end-1, r.clone()), 32);
+        }
+        assert_eq!(local_width(&p, 166, 128..172), 12);
+    }
+    #[test]
+    fn wide_slots_span_cache_domains_without_borrowing_idle_partitions() {
+        let mut t = chip(3, 32);
+        t.vendor = "AuthenticAMD".into();
+        for c in &mut t.cpus {
+            c.numa = 0;
+            c.llc = c.index / 32 * 32;
+        }
+        let mut cfg = Config::fresh(192);
+        cfg.placement = "cache".into();
+        cfg.slot_threads = 96;
+        let p = plan(&t, &cfg).unwrap().unwrap();
+        assert_eq!(p.slots, [0..96, 96..192]);
+        assert_eq!(p.cpus.iter().map(|c| c.id).collect::<BTreeSet<_>>().len(), 192);
+        for r in &p.slots {
+            let cpus = &p.cpus[r.clone()];
+            assert_eq!(cpus.iter().map(|c| (c.group, c.llc)).collect::<BTreeSet<_>>().len(), 3);
+            assert_eq!(cpus.iter().map(|c| (c.group, c.core)).collect::<BTreeSet<_>>().len(), 48);
+        }
+        let slots = Slots::new(192, 96, &p.slots);
+        let free = [false, true];
+        assert!(!slots.can_start(0, &free, 0));
+        assert!(slots.can_start(1, &free, 95));
+        assert!(!slots.can_start(2, &free, 0));
+        assert!(!slots.can_start(3, &free, 96));
     }
     #[test]
     fn cache_chip_fills_large_cache_physical_cores_then_other_ccd() {

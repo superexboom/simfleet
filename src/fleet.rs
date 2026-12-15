@@ -572,8 +572,6 @@ pub struct Fleet {
     signal_next: Instant,
     demand_next: Instant,
     demand_job: Option<JoinHandle<Instant>>,
-    /// Board results of this run another computer confirmed (`states`).
-    board_confirmed: u64,
     journals_at: Instant,
     journal_failed: bool,
     /// The ids this process holds (sys.rs `lock_id`), and those another holds.
@@ -623,6 +621,10 @@ pub struct Fleet {
     meter: Meter,
     /// The process's CPU time and the lanes' working time when last read (µs), and when.
     yield_seen: (Instant, u64, u64),
+    /// Completed jobs and work since the last CPU-time sample, before upload.
+    sample_tasks: u64,
+    sample_work: u64,
+    sample_gpu_work: u64,
     /// Since when the lanes have been given too little, and when that was last said.
     starved_since: Option<Instant>,
     starved_said: Option<Instant>,
@@ -692,7 +694,6 @@ impl Fleet {
             demand_next: Instant::now(),
             demand_job: None,
             signal_next: Instant::now(),
-            board_confirmed: 0,
             journals_at: Instant::now(),
             journal_failed: false,
             id_locks: Vec::new(),
@@ -733,6 +734,9 @@ impl Fleet {
             recycle: false,
             meter: Meter::new(),
             yield_seen: (Instant::now(), sys::process_cpu_us(), crate::affinity::lane_totals().1),
+            sample_tasks: 0,
+            sample_work: 0,
+            sample_gpu_work: 0,
             starved_since: None,
             starved_said: None,
             session_dropped: false,
@@ -754,7 +758,7 @@ impl Fleet {
         f.ensure_groups(f.open);
         // IDS WITH RESULTS LEFT by a run that ended before handing them in get
         // their groups too, which hand them in (one past `open` takes no work).
-        if let Some(last) = ids.iter().rposition(|v| !Journal::load(&f.paths.dir, v).results.is_empty()) {
+        if let Some(last) = ids.iter().rposition(|v| Journal::needs_upload(&f.paths.dir, v)) {
             f.ensure_groups(last + 1);
         }
         f
@@ -792,8 +796,8 @@ impl Fleet {
                 pace_ms: journal.pace_ms.max(0.0),
                 last_row: None,
                 nothing_at: None,
+                journal_dirty: quarantined > 0 || journal.tracking.dirty(),
                 journal,
-                journal_dirty: quarantined > 0,
                 not_before: now,
                 retry_at: now,
                 failures: 0,
@@ -1237,15 +1241,19 @@ impl Fleet {
         }
     }
 
-    /// THE NEXT ROW of the oldest pack with one, started — `false` when no pack has one.
-    fn start_row(&mut self) -> bool {
-        let pi=if self.slot_limit()>0 {
-            self.packs.iter().enumerate().filter(|(_,p)|!p.rows.is_empty())
-                .min_by_key(|(_,p)|self.tasks.iter().filter(|t|t.group==p.group).count()).map(|(i,_)|i)
-        }else {self.packs.iter().position(|p|!p.rows.is_empty())};
-        let Some(pi)=pi else {return false};
+    /// CPU rows start only where a free worker can take them immediately.
+    /// The bounded GPU look-ahead has no CPU affinity restriction.
+    fn next_pack(&self, eligible: impl Fn(usize) -> bool) -> Option<usize> {
+        let packs = self.packs.iter().enumerate().filter(|(_, p)| !p.rows.is_empty() && eligible(p.group));
+        if self.slot_limit() == 0 {
+            return packs.map(|(i, _)| i).next();
+        }
+        packs.min_by_key(|(_, p)| self.tasks.iter().filter(|t| t.group == p.group).count()).map(|(i, _)| i)
+    }
+
+    fn start_row(&mut self, pi: usize) {
         let p = &mut self.packs[pi];
-        let Some(mut w) = p.rows.pop_front() else { return false };
+        let Some(mut w) = p.rows.pop_front() else { return };
         p.running += 1;
         w["lease"] = json!(p.lease);
         let (gi, verifier, pid) = (p.group, p.verifier.clone(), p.id);
@@ -1255,7 +1263,6 @@ impl Fleet {
             }
             self.maybe_end_pack(pid);
         }
-        true
     }
 
     /// A leased task becomes a held one: a board row asks the engine for its fight.
@@ -1381,7 +1388,15 @@ impl Fleet {
     /// The journals changed since they were last written, written.
     fn save_journals(&mut self) {
         self.journals_at = Instant::now();
-        for g in &mut self.groups {
+        for (gi, g) in self.groups.iter_mut().enumerate() {
+            if g.journal.tracking.dirty() {
+                if let Err(e) = g.journal.save_tracking(&self.paths.dir) {
+                    if !self.journal_failed {
+                        self.ui.glog(gi, format!("{C_GO}[确认]{C_END} 无法保存确认历史，稍后重试（{e}）"));
+                    }
+                    self.journal_failed = true;
+                }
+            }
             if std::mem::take(&mut g.journal_dirty) {
                 if let Err(e) = g.journal.save(&self.paths.dir) {
                     g.journal_dirty = true;
@@ -1392,7 +1407,7 @@ impl Fleet {
                 }
             }
         }
-        self.journal_failed = self.groups.iter().any(|g| g.journal_dirty);
+        self.journal_failed = self.groups.iter().any(|g| g.journal_dirty || g.journal.tracking.dirty());
     }
 
     /// A PROTOCOL NEWER than this client's: it keeps working, and says so once.
@@ -1500,7 +1515,9 @@ impl Fleet {
             if self.tasks.iter().any(|t| t.group == gi && t.riven()) || self.sending.iter().any(|s| s.group == gi) {
                 continue;
             }
-            let held: usize = self.held_rows(gi).iter().map(|(_, r)| r.len()).sum();
+            // Avoid cloning thousands of question IDs on every completion.
+            // Only start_sync needs the actual list.
+            let held: usize = self.packs.iter().filter(|p| p.group == gi).map(|p| p.rows.len() + p.running).sum();
             let packs = self.packs.iter().filter(|p| p.group == gi).count() as u64;
             let idle = packs == 0 && held == 0;
             // AN OLDER ENGINE'S RESULTS go in first, under that engine, from an
@@ -1569,22 +1586,27 @@ impl Fleet {
         let consent = json!({ "v": self.cfg.consent_v, "at": self.cfg.consent_at });
         let (since, lease_max) = (sys::local_midnight_utc_hour(), self.dials.sync_lease_ms);
         let g = &mut self.groups[gi];
+        let untracked = g.journal.tracking.untracked;
         let old = g.journal.prune(sys::now_ms());
+        let expired = g.journal.tracking.untracked - untracked;
         if old > 0 {
             g.journal_dirty = true;
             self.ui.glog(gi, format!("{C_GO}[作废]{C_END} {old} 行结果存了超过一天仍没交上，已放弃"));
         }
         let refused: Vec<Value> = if current { g.refused_rows.iter().take(sync::REFUSED_MAX).cloned().collect() } else { Vec::new() };
         let pace = (g.pace_ms > 0.0).then(|| (g.pace_ms.round() as u64).clamp(100, lease_max));
+        let states = g.journal.tracking.ask_states();
+        let asked = states.len();
         let (body, results) = {
             let send = g.journal.to_send(&engine);
             if !last {
                 g.journal.renew_unsent(&engine, &send, &mut held);
             }
-            let body = sync::body(&g.verifier, &engine, consent, lanes, pace, want, &held, &send, &refused, g.journal.ask_states(), &since);
+            let body = sync::body(&g.verifier, &engine, consent, lanes, pace, want, &held, &send, &refused, states, &since);
             (body, send.iter().map(|k| k.question.clone()).collect::<Vec<_>>())
         };
-        self.trace.event(json!({"event":"sync_start","group":gi+1,"want_ms":want,"pace_ms":pace,"held":held.iter().map(|(_,r)|r.len()).sum::<usize>(),"results":results.len(),"relayed":self.net.relayed()}));
+        self.trace.event(json!({"event":"sync_start","group":gi+1,"want_ms":want,"pace_ms":pace,"held":held.iter().map(|(_,r)|r.len()).sum::<usize>(),"results":results.len(),"relayed":self.net.relayed(),
+            "states_asked":asked,"tracking_expired":expired,"pending":g.journal.tracking.pending.len()}));
         let sent = Sent {
             at: Instant::now(),
             engine,
@@ -1667,7 +1689,23 @@ impl Fleet {
             g.points = Some((now, r["points"].clone()));
         }
         g.refused_rows.retain(|x| !s.refused.iter().any(|q| x["question"].as_str() == Some(q.as_str())));
+        // Process the previous sync's receipts before admitting a new batch:
+        // confirmed rows must not be evicted to make room for new ones.
+        let gone = g.journal.tracking.gone;
+        let untracked = g.journal.tracking.untracked;
+        let confirmed = g.journal.tracking.states(&r);
         let (rows, work, dropped) = g.journal.settle(&s.results, &r, sys::now_ms());
+        let tracking = &g.journal.tracking;
+        let states = r["states"].as_array().map_or(&[][..], Vec::as_slice);
+        self.trace.event(json!({
+            "event":"sync_receipts","group":gi+1,"sent":s.results.len(),"taken":rows,"dropped":dropped,
+            "states_received":states.len(),"confirmed":confirmed,"gone":tracking.gone-gone,
+            "waiting":states.iter().filter(|s|s["state"]=="waiting").count(),
+            "checking":states.iter().filter(|s|s["state"]=="checking").count(),
+            "evicted":tracking.untracked-untracked,"pending":tracking.pending.len(),
+            "confirmed_total":tracking.confirmed,"untracked_total":tracking.untracked,
+            "today_points":r["points"]["today"]["points"]
+        }));
         if dropped > 0 {
             let reasons = r["dropped"].as_array().into_iter().flatten();
             let mut by_reason = [0u64; 3];
@@ -1683,11 +1721,9 @@ impl Fleet {
                 "sent":s.results.len(),"taken":rows,"dropped":dropped,
                 "not_held":by_reason[0],"stale_engine":by_reason[1],"other":by_reason[2]}));
         }
-        let confirmed = g.journal.states(&r);
         g.journal_dirty = true;
         g.done += rows;
         g.work += work;
-        self.board_confirmed += confirmed;
         if rows > 0 {
             self.ui.glog(gi, format!("{C_OK}[提交]{C_END} {rows} 行答案 · {:.2} 分", points(work)));
             self.ui.status(|st| {
@@ -1883,18 +1919,24 @@ impl Fleet {
     fn dispatch(&mut self) {
         let began=Instant::now();
         // Keep ready CPU work moving before GPU polling/preparation/cleanup.
-        self.fill_lanes(false);
+        let mut next = self.fill_lanes(false);
         let before_gpu=began.elapsed().as_millis();
         self.dispatch_gpu();
         let after_gpu=began.elapsed().as_millis();
+        // GPU polling can complete tasks or consume rows from the chosen pack.
+        if self.gpu.is_some() {
+            next = self.fill_lanes(false);
+        }
         for _ in 0..16 {
-            if self.fill_lanes(false) == 0 || !self.start_row() {
-                break;
-            }
+            let Some(pi) = next else { break };
+            self.start_row(pi);
+            next = self.fill_lanes(false);
         }
         // Local work first, then steal across nodes/cache domains when they
         // would otherwise idle. A single task can still use the full budget.
-        if crate::placement::active() { self.fill_lanes(true); }
+        if crate::placement::active() && (0..self.lanes()).any(|l| self.pool.pending(l) == 0) {
+            self.fill_lanes(true);
+        }
         self.ui.status(|s| s.activity(Instant::now(), self.pool.computing(), self.gpu.as_ref().is_some_and(|g|g.computing())));
         if self.slot_limit()>0 && self.slot_trace_at.elapsed()>=Duration::from_secs(5) && self.pool.computing() {
             self.slot_trace_at=Instant::now();
@@ -2022,7 +2064,9 @@ impl Fleet {
         // lanes free to take the rest. Never ask for artificial/duplicate rows.
         let gpu_rows=self.gpu.as_ref().expect("available").max_rows();
         for _ in 0..gpu_rows {
-            if self.tasks.len()>=gpu_rows*4+self.lanes()*2 || !self.start_row(){break;}
+            if self.tasks.len()>=gpu_rows*4+self.lanes()*2 {break;}
+            let Some(pi) = self.next_pack(|_| true) else { break };
+            self.start_row(pi);
         }
         let manager=self.gpu.as_ref().expect("available");
         let cpu_bytes=sys::process_memory().unwrap_or(0);
@@ -2062,8 +2106,8 @@ impl Fleet {
         }
     }
 
-    /// …one pass; the lanes it left free that a board row could use.
-    fn fill_lanes(&mut self, remote: bool) -> usize {
+    /// One pass, returning a pack that can use a remaining free lane.
+    fn fill_lanes(&mut self, remote: bool) -> Option<usize> {
         let lanes = self.lanes();
         let slots = self.cpu_slots();
         self.next_lane_group.resize(slots.count(),0);
@@ -2110,7 +2154,7 @@ impl Fleet {
                 if let Some(t)=self.tasks.iter().find(|t|t.id==*id) {used[t.group]+=1;}
             }
         }
-        let mut free = 0;
+        let mut free = vec![false; slots.count()];
         for lane in 0..lanes {
             if self.pool.pending(lane) > 0 {
                 continue;
@@ -2119,28 +2163,26 @@ impl Fleet {
             let bank=slots.bank(lane);
             // Build each group's task order once, then rotate group buckets.
             // Re-sorting every active task for every free lane scales poorly.
-            let candidates;
-            let order=if slots.partitioned() {
-                let groups=self.groups.len().max(1);
-                candidates=(0..groups).map(|i|(self.next_lane_group[bank]%groups+i)%groups)
-                    .filter(|g|slots.allows(*g,lane) && used[*g]<slots.width(*g))
-                    .flat_map(|g|by_group[g].iter().copied()).collect::<Vec<_>>();
-                &candidates
-            }else {&order};
-            for &ti in order {
+            let groups = self.groups.len().max(1);
+            let first = self.next_lane_group[bank] % groups;
+            let rotated = (0..groups).map(|i| (first+i)%groups)
+                .filter(|g| *g % slots.count() == bank)
+                .flat_map(|g| by_group[g].iter().copied());
+            let mut shared = order.iter().copied();
+            let mut rotated = rotated;
+            while let Some(ti) = if slots.partitioned() { rotated.next() } else { shared.next() } {
                 let t = &mut self.tasks[ti];
                 if !slots.allows(t.group,lane) || (slots.partitioned() && used[t.group]>=slots.width(t.group)) {continue;}
                 let mine = owner == Some(t.id);
                 let tag = self.pool.next_tag();
-                let share=slots.width(t.group);
-                // A partition already owns its locality. An old row's first
-                // touch must not keep it from making progress after budget changes.
-                let local=remote || slots.partitioned();
+                let range = slots.range(t.group);
+                // A wide slot can cover multiple caches. Start a local board
+                // row on each, then backfill only inside the same slot.
                 let job = match &mut t.runner {
                     // Never on a leader's lane: its next lead step must not wait.
-                    Runner::Board(b) if owner.is_none() => b.job_on(tag, share, lane, local).map(|c| (b.backend(backend), c)),
+                    Runner::Board(b) if owner.is_none() => b.job_on(tag, range, lane, remote).map(|c| (b.backend(backend), c)),
                     Runner::Riven(r) if (owner.is_none() || mine)
-                        && (local || r.leader.is_none_or(|l| crate::placement::same_domain(l,lane))) => r.job(lane, tag, share).map(|c| (r.backend, c)),
+                        && (remote || slots.partitioned() || r.leader.is_none_or(|l| crate::placement::same_domain(l,lane))) => r.job(lane, tag, range.len()).map(|c| (r.backend, c)),
                     _ => None,
                 };
                 if let Some((backend, call)) = job {
@@ -2158,10 +2200,11 @@ impl Fleet {
                 }
             }
             if self.pool.pending(lane) == 0 && owner.is_none() {
-                free += 1;
+                free[bank] = true;
             }
         }
-        free
+        if remote || !free.contains(&true) { return None; }
+        self.next_pack(|group| slots.can_start(group, &free, used[group]))
     }
 
     /// One finished job, into its task; a task that is done is answered.
@@ -2351,7 +2394,10 @@ impl Fleet {
 
     /// WHAT WAS COMPUTED, as it is: the speed shown counts work done here, not
     /// the moment the server took it (a protocol 8 result waits for a sync).
-    fn computed(&self, work: u64, gpu: bool) {
+    fn computed(&mut self, work: u64, gpu: bool) {
+        self.sample_tasks += 1;
+        self.sample_work += work;
+        if gpu { self.sample_gpu_work += work; }
         let now = Instant::now();
         self.ui.status(|st| {
             st.record_computed(now, work, gpu);
@@ -2716,7 +2762,10 @@ impl Fleet {
         let (kept_rows, kept_work) = self.kept();
         // BOARD RESULTS' STANDING, protocol 8: those taken and not settled yet
         // wait; protocol 7's is asked of `/api/board/mine` (`refresh_stats`).
-        let board = (self.proto == 8).then(|| (self.board_confirmed, self.groups.iter().map(|g| g.journal.pending.len() as u64).sum::<u64>()));
+        let board = (self.proto == 8).then(|| self.groups.iter().fold((0, 0, 0, 0), |(c, p, u, gone), g| {
+            let t = &g.journal.tracking;
+            (c + t.confirmed, p + t.pending.len() as u64, u + t.untracked, gone + t.gone)
+        }));
         let open_rows = self.signal_counts(now).map(|(open, _)| open);
         self.ui.status(|s| {
             s.state = state;
@@ -2724,8 +2773,9 @@ impl Fleet {
             s.open_rows = open_rows;
             s.kept_rows = kept_rows;
             s.kept_work = kept_work;
-            if let Some(b) = board {
-                s.board_states = b;
+            s.board_tracking = board.map(|(_, _, untracked, gone)| (untracked, gone));
+            if let Some((confirmed, pending, _, _)) = board {
+                s.board_states = (confirmed, pending);
             }
             s.confirmed = s.board_states.0 + s.riven_states.0;
             s.waiting = s.board_states.1 + s.riven_states.1;
@@ -2764,6 +2814,18 @@ impl Fleet {
         let (dc, dw) = (cpu.saturating_sub(cpu0) as f64, wall.saturating_sub(wall0) as f64);
         let lanes = self.lanes();
         let cores=dc/span.max(1.0);
+        if self.sample_tasks > 0 || self.pool.computing() {
+            self.trace.event(json!({
+                "event":"throughput", "span_ms":span/1000.0, "effective_cores":cores,
+                "lanes":lanes, "slot_threads":self.slot_limit(), "open":self.open,
+                "active_tasks":self.tasks.len(), "queued_rows":self.packs.iter().map(|p| p.rows.len()).sum::<usize>(),
+                "completed":self.sample_tasks, "work":self.sample_work, "gpu_work":self.sample_gpu_work,
+                "placement":self.cfg.placement, "engine":self.rel.engine
+            }));
+            self.sample_tasks = 0;
+            self.sample_work = 0;
+            self.sample_gpu_work = 0;
+        }
         if cores<(lanes as f64)*0.5 && self.held_why().is_none() && !self.tasks.is_empty() {
             self.trace.event(json!({"event":"cpu_underfilled","span_ms":span/1000.0,"effective_cores":cores,"lanes":lanes,"cpu_pending_lanes":(0..lanes).filter(|l|self.pool.pending(*l)>0).count(),"active_tasks":self.tasks.len(),"gpu_pending_rows":self.tasks.iter().filter(|t|matches!(&t.runner,Runner::Board(b) if b.gpu_pending)).count(),"held_rows":self.packs.iter().map(|p|p.rows.len()).sum::<usize>(),"syncing_groups":self.groups.iter().filter(|g|g.syncing.is_some()).count(),"placement":self.cfg.placement}));
         }
