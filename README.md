@@ -1,6 +1,6 @@
 # simfleet
 
-[`0.9.6-preview.2`](docs/releases/v0.9.6-preview.2.md) 为引擎 `61c6659692b7`、`d10c297354c8` 和 `ad8feed2670b` 上的翠雀 Prime 多目标任务启用可中断计算，防止单行持续占用计算线程。
+[`0.9.6` 正式版](docs/releases/v0.9.6.md) 跟进 [WFSim #58](https://github.com/magenie33/wfsim/pull/58)。翠雀 Prime 多目标任务在已修复的引擎 `0961e55815f5` 上可正常使用原生计算。客户端为三个有卡死风险的旧引擎保留超时保护。
 
 `0.9.5` 改进多缓存域调度和协议 8 的结果追踪。升级请保留原目录的配置、`kept/` 和引擎。192 线程机器建议先用共享线程池（`slot_threads = 0`、`slots = 0`、`max_slots = 2`、`placement = "auto"`）。固定分区可跨同一 NUMA 节点内的缓存域，每个域优先运行自己的榜单行，空闲时在分区内补位。
 
