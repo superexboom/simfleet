@@ -1,2 +1,4 @@
 engine_update::tests::deadline_survives_new_upstream_versions_and_serialization
+engine_update::tests::expired_engine_libraries_are_deleted_72_hours_after_their_grace_ends
+engine_update::tests::deadlines_survive_restart_and_a_new_selection
 work::tests::failed_final_score_is_not_an_answer

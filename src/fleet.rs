@@ -604,6 +604,8 @@ pub struct Fleet {
     switch_to: Option<(Release, Arc<Code>)>,
     /// When a failed preparation may be tried again.
     engine_retry: Instant,
+    /// When the disk was last swept of engines whose grace ran out (`sweep_engines`).
+    swept_at: Instant,
     control_at: Instant,
     control_busy: f64,
     control_cap: f64,
@@ -714,6 +716,7 @@ impl Fleet {
             engine_load: None,
             switch_to: None,
             engine_retry: Instant::now(),
+            swept_at: Instant::now(),
             control_at: Instant::now(),
             control_busy: 0.0,
             control_cap: 0.0,
@@ -3141,6 +3144,7 @@ impl Fleet {
         if self.release_read.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(Some(r)) = self.release_read.take().and_then(|h| h.join().ok()) {
                 self.note_protocol(&r);
+                self.sweep_engines(&r);
                 if let Some(e) = r["engine"].as_str().filter(|e| *e != self.rel.engine && e.len() == 12) {
                     let until = r["accepted"]
                         .as_array()
@@ -3216,6 +3220,24 @@ impl Fleet {
         self.tag_task.clear();
         self.exec = Exec::new(code);
         self.ui.status(|s| s.backend = backend.into());
+    }
+
+    /// Only a fresh site response can confirm the engine is still current.
+    fn sweep_engines(&mut self, manifest: &Value) {
+        if self.swept_at.elapsed() < Duration::from_secs(3600)
+            || self.engine_load.is_some() || self.switch_to.is_some() || self.native_load.is_some()
+            || self.stale || manifest["engine"] != self.rel.engine
+        {
+            return;
+        }
+        let Ok(latest) = crate::work::parse_release(manifest) else { return };
+        if !manifest["accepted"].as_array().is_some_and(|a| a.len() == latest.accepted.len()) {
+            return;
+        }
+        self.swept_at = Instant::now();
+        if let Err(e) = crate::engine_update::refresh_retention(&self.paths, &latest, &self.ui) {
+            self.ui.log(format!("{C_GO}[引擎]{C_END} 保存保留期限失败，跳过清理：{e}"));
+        }
     }
 
     /// ON THE WASM, look again every ten minutes for a published native build of

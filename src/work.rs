@@ -91,7 +91,7 @@ pub fn native_lib_names(engine: &str, variant: &str) -> Vec<String> {
     out
 }
 
-fn legacy_native_lib_name(engine: &str, variant: &str) -> String {
+pub(crate) fn legacy_native_lib_name(engine: &str, variant: &str) -> String {
     if cfg!(windows) {
         format!("{engine}{variant}.dll")
     } else if cfg!(target_os = "macos") {
