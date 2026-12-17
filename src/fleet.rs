@@ -604,6 +604,8 @@ pub struct Fleet {
     switch_to: Option<(Release, Arc<Code>)>,
     /// When a failed preparation may be tried again.
     engine_retry: Instant,
+    /// When the disk was last swept of engines whose grace ran out (`sweep_engines`).
+    swept_at: Instant,
     control_at: Instant,
     control_busy: f64,
     control_cap: f64,
@@ -714,6 +716,7 @@ impl Fleet {
             engine_load: None,
             switch_to: None,
             engine_retry: Instant::now(),
+            swept_at: Instant::now(),
             control_at: Instant::now(),
             control_busy: 0.0,
             control_cap: 0.0,
@@ -2460,6 +2463,7 @@ impl Fleet {
 
     /// Answers that arrived, and the riven gains' leases kept alive.
     fn housekeeping(&mut self) {
+        self.sweep_engines();
         let mut i = 0;
         while i < self.sending.len() {
             if self.sending[i].handle.is_finished() {
@@ -3216,6 +3220,17 @@ impl Fleet {
         self.tag_task.clear();
         self.exec = Exec::new(code);
         self.ui.status(|s| s.backend = backend.into());
+    }
+
+    /// Expired engines waste disk while a machine runs for days; look once an
+    /// hour, not once a task.
+    fn sweep_engines(&mut self) {
+        if self.swept_at.elapsed() < Duration::from_secs(3600) {
+            return;
+        }
+        self.swept_at = Instant::now();
+        let state = crate::engine_update::State::read(&self.paths);
+        crate::engine_update::sweep(&self.paths, &state, &self.rel, &self.rel.engine, &self.ui);
     }
 
     /// ON THE WASM, look again every ten minutes for a published native build of
