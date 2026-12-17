@@ -212,17 +212,21 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+pub const STALLED_LARKSPUR_ENGINE: &str = "61c6659692b7";
+
 /// The engine from its wasm `bytes` (named by `rel`) and its data `pack`:
 /// compiled (or read from the compile cache), with a native build beside it if
 /// one matches.
 pub fn build_code(net: &Net, paths: &Paths, cfg: &Config, ui: &Ui, rel: &Release, bytes: &[u8], pack: Option<Arc<Vec<u8>>>) -> Result<Arc<Code>> {
     std::fs::create_dir_all(&paths.cache)?;
-    let cwasm = paths.cache.join(format!("{}.wasmtime49.cwasm", rel.wasm));
+    let guarded = rel.engine == STALLED_LARKSPUR_ENGINE;
+    let suffix = if guarded { ".epoch" } else { "" };
+    let cwasm = paths.cache.join(format!("{}{suffix}.wasmtime49.cwasm", rel.wasm));
     if !cwasm.exists() {
         ui.status(|s| s.note = "编译引擎（只在新版本第一次运行时）…".into());
     }
     let t = Instant::now();
-    let wasm = WasmCode::load(bytes, &cwasm)?.with_pack(pack.clone());
+    let wasm = WasmCode::load(bytes, &cwasm, guarded)?.with_pack(pack.clone());
     if t.elapsed() > Duration::from_secs(1) {
         ui.log(format!("{C_INFO}[引擎]{C_END} 编译完成，用时 {:.1}s（已缓存）", t.elapsed().as_secs_f64()));
     }
@@ -818,8 +822,14 @@ impl BoardRun {
             spent: 0.0,
         }
     }
-    pub fn enable_native(&mut self, code: Arc<Code>, req: &Value) {
-        self.native = NativeBoard::new(code, req, &self.ruler, false);
+    pub fn select_backend(&mut self, code: &Arc<Code>, req: &Value, backend: Backend) {
+        // The native ABI can't interrupt an in-flight call. Keep these rows on
+        // the interruptible reference engine, including when GPU is enabled.
+        self.force_wasm = code.wasm.guarded_board() && req["weapon"] == "larkspur_prime"
+            && (self.ruler.starts_with("standard_multi_target") || req["formation"].as_array().is_some_and(|a| !a.is_empty()));
+        if !self.force_wasm && backend == Backend::Native {
+            self.native = NativeBoard::new(code.clone(), req, &self.ruler, false);
+        }
     }
     pub fn request(&self) -> Value { serde_json::from_str(&self.req_s).expect("retained board request") }
     pub fn backend(&self, default: Backend) -> Backend { if self.force_wasm { Backend::Wasm } else { default } }
@@ -961,7 +971,8 @@ pub fn measure_row(
     tick: &mut dyn FnMut(u32, u32),
 ) -> Result<Option<RowScore>> {
     let mut row = BoardRun::new(req, ruler);
-    if backend == Backend::Native { row.enable_native(pool.code().clone(), req); }
+    row.select_backend(pool.code(), req, backend);
+    let backend = row.backend(backend);
     if row.runs == 0 {
         bail!("a row of no runs");
     }

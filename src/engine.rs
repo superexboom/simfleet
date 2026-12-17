@@ -37,6 +37,9 @@ pub struct Host {
 
 pub struct WasmCode {
     engine: Engine,
+    // Only the affected release pays for interrupt checks. A weak ticker
+    // goes away when the last owner of this compiled code disappears.
+    clock: Option<Arc<Engine>>,
     module: Module,
     linker: Linker<Host>,
     /// The release's data pack, installed into every instance; None for a
@@ -64,8 +67,8 @@ fn zero(t: &ValType) -> Val {
 
 impl WasmCode {
     /// Compile `bytes`, or read the compiled copy cached at `cached`.
-    pub fn load(bytes: &[u8], cached: &Path) -> Result<WasmCode> {
-        let engine = Engine::new(&config()).map_err(we)?;
+    pub fn load(bytes: &[u8], cached: &Path, interruptible: bool) -> Result<WasmCode> {
+        let engine = Engine::new(config().epoch_interruption(interruptible)).map_err(we)?;
         let from_cache = if cached.exists() {
             // SAFETY: the file is one this program wrote with `serialize` for
             // this engine configuration; wasmtime refuses a mismatched one.
@@ -140,8 +143,20 @@ impl WasmCode {
         }
         let has_export = |n: &str| module.exports().any(|e| e.name() == n);
         let has_split_finals = has_export("verify_final") && has_export("finish_finals");
-        Ok(WasmCode { engine, module, linker, pack: None, has_split_finals })
+        let clock = if interruptible {
+            let clock = Arc::new(engine.clone());
+            let weak = Arc::downgrade(&clock);
+            std::thread::Builder::new().name("board-clock".into()).spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let Some(engine) = weak.upgrade() else { break };
+                engine.increment_epoch();
+            })?;
+            Some(clock)
+        } else { None };
+        Ok(WasmCode { engine, clock, module, linker, pack: None, has_split_finals })
     }
+
+    pub fn guarded_board(&self) -> bool { self.clock.is_some() }
 
     /// The data pack every instance of this module is given first.
     pub fn with_pack(mut self, pack: Option<Arc<Vec<u8>>>) -> WasmCode {
@@ -152,7 +167,17 @@ impl WasmCode {
 
 type FinishFinalsWasm = TypedFunc<(u32, u32, u32), (u32, u32)>;
 
+#[derive(Debug)]
+pub struct BoardTimeout(pub String);
+impl std::fmt::Display for BoardTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "引擎分片超时（{}），丢弃本行，继续计算", self.0)
+    }
+}
+impl std::error::Error for BoardTimeout {}
+
 pub struct WasmInst {
+    guarded: bool,
     store: Store<Host>,
     mem: Memory,
     malloc: TypedFunc<(u32, u32), u32>,
@@ -166,6 +191,7 @@ pub struct WasmInst {
 impl WasmInst {
     pub fn new(code: &WasmCode) -> Result<WasmInst> {
         let mut store = Store::new(&code.engine, Host { table: None });
+        if code.guarded_board() { store.set_epoch_deadline(1 << 50); }
         let inst = code.linker.instantiate(&mut store, &code.module).map_err(we)?;
         store.data_mut().table = inst.get_table(&mut store, "__wbindgen_externrefs");
         if let Ok(start) = inst.get_typed_func::<(), ()>(&mut store, "__wbindgen_start") {
@@ -178,6 +204,7 @@ impl WasmInst {
             .iter()
             .find_map(|n| inst.get_typed_func::<(u32, u32), (u32, u32)>(&mut store, n).ok());
         let mut w = WasmInst {
+            guarded: code.guarded_board(),
             malloc: inst.get_typed_func(&mut store, "__wbindgen_malloc").map_err(we)?,
             free: inst.get_typed_func(&mut store, "__wbindgen_free").map_err(we)?,
             api: inst.get_typed_func(&mut store, "api").map_err(we)?,
@@ -216,7 +243,17 @@ impl WasmInst {
     pub fn api(&mut self, path: &str, body: &str) -> Result<String> {
         let pp = self.put(path)?;
         let bp = self.put(body)?;
-        let (p, n) = self.api.call(&mut self.store, (pp, path.len() as u32, bp, body.len() as u32)).map_err(we)?;
+        // Budget a single shard call, never the entire row or a riven search.
+        // Exec discards the instance on a trap; no partial shards survive.
+        let timed = self.guarded && path.starts_with("/api/board/");
+        if timed { self.store.set_epoch_deadline(if path == "/api/board/runs" { 6 } else { 30 }); }
+        let result = self.api.call(&mut self.store, (pp, path.len() as u32, bp, body.len() as u32));
+        if timed { self.store.set_epoch_deadline(1 << 50); }
+        let (p, n) = result.map_err(|e| {
+            if timed && matches!(e.downcast_ref::<wasmtime::Trap>(), Some(wasmtime::Trap::Interrupt)) {
+                anyhow!(BoardTimeout(path.to_owned()))
+            } else { we(e) }
+        })?;
         self.take(p, n)
     }
 
@@ -945,7 +982,7 @@ mod tests {
         let path=std::path::PathBuf::from(std::env::var("SIMFLEET_TEST_LIB").expect("library"));
         let wasm=std::fs::read(std::env::var("SIMFLEET_TEST_WASM").expect("wasm")).unwrap();
         let cache=std::env::temp_dir().join(format!("simfleet-cancel-{}.cwasm",std::process::id()));
-        let code=Arc::new(Code{wasm:WasmCode::load(&wasm,&cache).unwrap(),native:Some(NativeLib::open(&path).unwrap())});
+        let code=Arc::new(Code{wasm:WasmCode::load(&wasm,&cache,false).unwrap(),native:Some(NativeLib::open(&path).unwrap())});
         let req=serde_json::json!({"weapon":"braton_prime","mods":["serration","split_chamber"],"enemy":"corrupted_heavy_gunner","level":100,"duration":1.0,"runs":64,"seed":42});
         {
             let mut exec=Exec::new(code.clone());

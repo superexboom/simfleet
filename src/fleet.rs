@@ -1286,7 +1286,7 @@ impl Fleet {
                     let runs = o["request"]["runs"].as_u64().unwrap_or(0);
                     self.ui.glog(gi, format!("{C_GO}[开始]{C_END} 榜单  {label}  {runs} 次模拟"));
                     let mut row = BoardRun::new(&o["request"], &ruler);
-                    if backend == Backend::Native { row.enable_native(self.pool.code().clone(), &o["request"]); }
+                    row.select_backend(self.pool.code(), &o["request"], backend);
                     (Runner::Board(row), label, None)
                 }
                 // A ROW THIS ENGINE REFUSES (protocol 8): said so in the next
@@ -2230,6 +2230,11 @@ impl Fleet {
                 self.answer(t, f);
             }
             Err(e) => {
+                if let Some(timeout) = e.downcast_ref::<crate::engine::BoardTimeout>() {
+                    let t = &self.tasks[ti];
+                    self.trace.event(json!({"event":"board_timeout","engine":self.rel.engine,"group":t.group+1,"label":t.label,"path":timeout.0}));
+                    if self.offline { eprintln!("board_timeout {} {timeout}", t.label); }
+                }
                 if let Some(bad) = e.downcast_ref::<crate::work::InvalidBoardScore>() {
                     let t = &self.tasks[ti];
                     let request = match &t.runner { Runner::Board(b)=>b.request(), _=>Value::Null };
