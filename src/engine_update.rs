@@ -58,7 +58,7 @@ impl State {
     pub fn can_wait(&self, current: &Release, latest: &Release, hours: u64, now: u64) -> bool {
         // Do not prolong releases with known stalls while waiting for native PGO.
         if hours == 0 || current.engine == latest.engine
-            || matches!(current.engine.as_str(), "c43203504fc4" | crate::work::STALLED_LARKSPUR_ENGINE) {
+            || current.engine == "c43203504fc4" || work::needs_larkspur_guard(&current.engine) {
             return false;
         }
         if !latest.protocols.is_empty()
@@ -229,7 +229,7 @@ mod tests {
         assert!(!s.can_wait(&old, &latest, 0, now));
         latest.accepted.clear();
         assert!(!s.can_wait(&old, &latest, 48, now));
-        for id in ["c43203504fc4", "61c6659692b7"] {
+        for id in ["c43203504fc4", "61c6659692b7", "d10c297354c8", "ad8feed2670b"] {
             let unsafe_old = rel(id);
             latest.accepted.push(work::Accepted { engine: unsafe_old.engine.clone(), until: crate::sys::iso(now + 72 * 3_600_000), join: false });
             s.observe(&unsafe_old, &latest, now);

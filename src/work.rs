@@ -212,14 +212,16 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-pub const STALLED_LARKSPUR_ENGINE: &str = "61c6659692b7";
+pub fn needs_larkspur_guard(engine: &str) -> bool {
+    matches!(engine, "61c6659692b7" | "d10c297354c8" | "ad8feed2670b")
+}
 
 /// The engine from its wasm `bytes` (named by `rel`) and its data `pack`:
 /// compiled (or read from the compile cache), with a native build beside it if
 /// one matches.
 pub fn build_code(net: &Net, paths: &Paths, cfg: &Config, ui: &Ui, rel: &Release, bytes: &[u8], pack: Option<Arc<Vec<u8>>>) -> Result<Arc<Code>> {
     std::fs::create_dir_all(&paths.cache)?;
-    let guarded = rel.engine == STALLED_LARKSPUR_ENGINE;
+    let guarded = needs_larkspur_guard(&rel.engine);
     let suffix = if guarded { ".epoch" } else { "" };
     let cwasm = paths.cache.join(format!("{}{suffix}.wasmtime49.cwasm", rel.wasm));
     if !cwasm.exists() {
