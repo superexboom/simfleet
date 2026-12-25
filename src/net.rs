@@ -101,13 +101,17 @@ pub struct Reply {
 
 impl Net {
     pub fn new(base: &str, session: Option<String>) -> Net {
+        let proxy = crate::proxy::ProxySetting::resolve();
         let make = |roots: ureq::tls::RootCerts| -> ureq::Agent {
-            ureq::Agent::config_builder()
-                .timeout_connect(Some(CONNECT_TIMEOUT))
-                .timeout_global(Some(Duration::from_secs(30)))
-                .http_status_as_error(false)
-                .user_agent(USER_AGENT)
-                .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
+            proxy
+                .apply(
+                    ureq::Agent::config_builder()
+                        .timeout_connect(Some(CONNECT_TIMEOUT))
+                        .timeout_global(Some(Duration::from_secs(30)))
+                        .http_status_as_error(false)
+                        .user_agent(USER_AGENT)
+                        .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build()),
+                )
                 .build()
                 .into()
         };
