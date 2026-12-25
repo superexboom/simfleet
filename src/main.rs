@@ -26,6 +26,7 @@ mod jsnum;
 mod json_numbers;
 mod maintenance;
 mod placement;
+mod proxy;
 mod settings;
 mod engine_update;
 mod reference_cache;
