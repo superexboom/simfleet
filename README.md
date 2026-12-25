@@ -1,5 +1,7 @@
 # simfleet
 
+[`0.9.7` 正式版](docs/releases/v0.9.7.md) 修复 Windows 系统代理地址带 `http://` 前缀时，客户端启动报 `os error 11001`、无法连接 WFSim 的问题。支持分协议代理和带认证的 HTTP、HTTPS 代理。
+
 [`0.9.6` 正式版](docs/releases/v0.9.6.md) 跟进 [WFSim #58](https://github.com/magenie33/wfsim/pull/58)。翠雀 Prime 多目标任务在已修复的引擎 `0961e55815f5` 上可正常使用原生计算。客户端为三个有卡死风险的旧引擎保留超时保护。
 
 客户端根据网站公布的接受期限清理旧原生引擎。到期后再保留 72 小时，只清理 `engines/` 顶层可识别的本平台原生库，保留期限未知的旧文件和 GPU 子目录。升级时一并保留 `engine-state.json`，以便延续已记录的期限。

@@ -54,11 +54,17 @@ struct Route {
 }
 
 #[derive(Clone)]
-pub struct Net {
+struct Agents {
     /// Certificates checked by the operating system, as a browser checks them.
     agent: ureq::Agent,
     /// …and by the bundled Mozilla roots, for a system whose verifier fails.
     fallback: ureq::Agent,
+}
+
+#[derive(Clone)]
+pub struct Net {
+    https: Result<Agents, &'static str>,
+    http: Option<Result<Agents, &'static str>>,
     pub base: String,
     pub session: Option<String>,
     route: Arc<(Mutex<Route>, Condvar)>,
@@ -99,25 +105,32 @@ pub struct Reply {
     pub set_cookies: Vec<String>,
 }
 
-impl Net {
-    pub fn new(base: &str, session: Option<String>) -> Net {
-        let proxy = crate::proxy::ProxySetting::resolve();
+impl Agents {
+    fn new(proxy: Option<ureq::Proxy>) -> Self {
         let make = |roots: ureq::tls::RootCerts| -> ureq::Agent {
-            proxy
-                .apply(
-                    ureq::Agent::config_builder()
-                        .timeout_connect(Some(CONNECT_TIMEOUT))
-                        .timeout_global(Some(Duration::from_secs(30)))
-                        .http_status_as_error(false)
-                        .user_agent(USER_AGENT)
-                        .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build()),
-                )
+            ureq::Agent::config_builder()
+                .proxy(proxy.clone())
+                .timeout_connect(Some(CONNECT_TIMEOUT))
+                .timeout_global(Some(Duration::from_secs(30)))
+                .http_status_as_error(false)
+                .user_agent(USER_AGENT)
+                .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
                 .build()
                 .into()
         };
-        Net {
+        Self {
             agent: make(ureq::tls::RootCerts::PlatformVerifier),
             fallback: make(ureq::tls::RootCerts::WebPki),
+        }
+    }
+}
+
+impl Net {
+    pub fn new(base: &str, session: Option<String>) -> Net {
+        let proxy = crate::proxy::ProxySetting::resolve();
+        Net {
+            https: proxy.https.map(Agents::new),
+            http: proxy.http.map(|p| p.map(Agents::new)),
             base: base.trim_end_matches('/').to_string(),
             session: session.filter(|s| !s.is_empty()),
             route: Arc::default(),
@@ -259,7 +272,7 @@ impl Net {
             let t = Instant::now();
             let url = format!("{base}/api/board/ping");
             let ok = self
-                .call(|a| a.get(&url).config().timeout_connect(Some(Duration::from_secs(4))).timeout_global(Some(Duration::from_secs(4))).build().call())
+                .call(&url, |a| a.get(&url).config().timeout_connect(Some(Duration::from_secs(4))).timeout_global(Some(Duration::from_secs(4))).build().call())
                 .ok()
                 .and_then(|mut r| {
                     (r.status().as_u16() == 200).then_some(())?;
@@ -277,12 +290,14 @@ impl Net {
 
     /// One request, on the system verifier and then — only if the connection
     /// itself failed — once more on the bundled roots.
-    fn call(&self, f: impl Fn(&ureq::Agent) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<ureq::http::Response<ureq::Body>> {
-        match f(&self.agent) {
+    fn call(&self, url: &str, f: impl Fn(&ureq::Agent) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<ureq::http::Response<ureq::Body>> {
+        let pool = if url.starts_with("http://") { self.http.as_ref().unwrap_or(&self.https) } else { &self.https };
+        let agents = pool.as_ref().map_err(|msg| anyhow!("{msg}"))?;
+        match f(&agents.agent) {
             Ok(r) => Ok(r),
             // ONLY A HANDSHAKE THAT FAILED is tried again: nothing was sent, so
             // nothing (a result, a lease) can arrive twice.
-            Err(first) if tls_failure(&first) => f(&self.fallback).map_err(|second| anyhow::anyhow!("{}", explain(&first, &second))),
+            Err(first) if tls_failure(&first) => f(&agents.fallback).map_err(|second| anyhow::anyhow!("{}", explain(&first, &second))),
             Err(e) => Err(e.into()),
         }
     }
@@ -338,19 +353,11 @@ impl Net {
     /// One POST by the relay or direct; the session goes only direct.
     fn post_by(&self, relay: bool, path: &str, text: &str) -> Result<Reply> {
         let timeout = if relay || relay_carries(path) { BOARD_POST_TIMEOUT } else { Duration::from_secs(30) };
-        let mut resp = self.call(|a| {
-            if relay {
-                return a
-                    .post(&format!("{RELAY}{path}"))
-                    .header("Content-Type", "application/json")
-                    .config()
-                    .timeout_global(Some(timeout))
-                    .build()
-                    .send(text);
-            }
-            let mut req = a.post(&self.url(path)).header("Content-Type", "application/json");
+        let url = if relay { format!("{RELAY}{path}") } else { self.url(path) };
+        let mut resp = self.call(&url, |a| {
+            let mut req = a.post(&url).header("Content-Type", "application/json");
             // The session is the site's: never sent to another host.
-            if let (Some(s), false) = (&self.session, path.starts_with("http")) {
+            if let (Some(s), false) = (&self.session, relay || path.starts_with("http")) {
                 req = req.header("Cookie", &format!("wfsim_session={s}"));
             }
             req.config().timeout_global(Some(timeout)).build().send(text)
@@ -386,7 +393,7 @@ impl Net {
             || url.starts_with(SITE)
             || url.starts_with(RELAY)
             || url.starts_with(CDN);
-        let mut resp = self.call(|a| {
+        let mut resp = self.call(&url, |a| {
             a.get(&url)
                 .header("Cache-Control", "no-store")
                 .config()
@@ -398,8 +405,9 @@ impl Net {
     }
 
     pub fn get_timeout(&self, path: &str, timeout: Duration) -> Result<Reply> {
-        let mut resp = self.call(|a| {
-            let mut req = a.get(&self.url(path)).header("Cache-Control", "no-store");
+        let url = self.url(path);
+        let mut resp = self.call(&url, |a| {
+            let mut req = a.get(&url).header("Cache-Control", "no-store");
             // The session is the site's: never sent to another host.
             if let (Some(s), false) = (&self.session, path.starts_with("http")) {
                 req = req.header("Cookie", &format!("wfsim_session={s}"));
@@ -460,7 +468,7 @@ impl Net {
     }
 
     pub(crate) fn download_asset(&self, url: &str, timeout: Duration, limit: u64, mut progress: impl FnMut(u64, u64)) -> Result<Vec<u8>> {
-        let mut resp = self.call(|a| a.get(url).config().timeout_global(Some(timeout)).build().call())?;
+        let mut resp = self.call(url, |a| a.get(url).config().timeout_global(Some(timeout)).build().call())?;
         if resp.status().as_u16() == 404 {
             bail!(NotFound);
         }

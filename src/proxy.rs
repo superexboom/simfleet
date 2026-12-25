@@ -14,45 +14,56 @@
 //! value is a URI already, and letting ureq read it keeps its own `NO_PROXY`
 //! handling.
 
-/// What to put in an agent's proxy setting.
-pub enum ProxySetting {
-    /// Leave ureq's own lookup in place: an environment proxy it reads itself,
-    /// or no proxy at all.
-    Default,
-    /// Set it explicitly: `Some` for a proxy, `None` for a direct connection.
-    Explicit(Option<ureq::Proxy>),
+/// Keep invalid settings distinct from a direct connection. Never include the
+/// raw registry value (it may contain credentials) in an error.
+pub type ProxyResult = Result<Option<ureq::Proxy>, &'static str>;
+
+pub struct ProxySetting {
+    pub https: ProxyResult,
+    /// Separate pool only when Windows specifies a different HTTP route.
+    pub http: Option<ProxyResult>,
 }
 
 impl ProxySetting {
     /// Resolve the setting from the environment and, on Windows, the system's
     /// Internet Settings.
-    pub fn resolve() -> ProxySetting {
-        // A parseable env proxy is already a URI and ureq applies its NO_PROXY
-        // to it: leave the whole lookup to ureq.
-        const ENV: [&str; 6] = ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
-        if ENV.iter().any(|name| std::env::var(name).is_ok_and(|v| ureq::Proxy::new(&v).is_ok())) {
-            return ProxySetting::Default;
-        }
+    pub fn resolve() -> Self {
         #[cfg(windows)]
         {
-            ProxySetting::Explicit(windows_system_proxy())
+            const ENV: [&str; 3] = ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"];
+            // Windows environment variable names are case insensitive.
+            if !ENV
+                .iter()
+                .any(|name| std::env::var(name).is_ok_and(|v| ureq::Proxy::new(&v).is_ok()))
+            {
+                return windows_system_proxy().unwrap_or(Self {
+                    https: Ok(None),
+                    http: None,
+                });
+            }
         }
-        #[cfg(not(windows))]
-        ProxySetting::Default
+        Self {
+            https: Ok(ureq::Proxy::try_from_env()),
+            http: None,
+        }
     }
 
-    /// Apply the setting to an agent's configuration builder.
-    pub fn apply(&self, builder: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-        match self {
-            ProxySetting::Default => builder,
-            ProxySetting::Explicit(proxy) => builder.proxy(proxy.clone()),
+    #[cfg(any(windows, test))]
+    fn from_server(raw: &str, no_proxy: &[&str]) -> Self {
+        let https = normalize_proxy_server(raw, true);
+        let http = normalize_proxy_server(raw, false);
+        let build = |uri: Option<String>| uri.map(|u| proxy_from_uri(&u, no_proxy)).transpose();
+        let http = (http != https).then(|| build(http));
+        Self {
+            https: build(https),
+            http,
         }
     }
 }
 
 /// The proxy Windows is set to, if it is on.
 #[cfg(windows)]
-fn windows_system_proxy() -> Option<ureq::Proxy> {
+fn windows_system_proxy() -> Option<ProxySetting> {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
     use winreg::RegKey;
 
@@ -63,27 +74,29 @@ fn windows_system_proxy() -> Option<ureq::Proxy> {
         return None;
     }
     let raw = key.get_value::<String, _>("ProxyServer").ok()?;
-    let uri = normalize_proxy_server(&raw)?;
     // NO_PROXY, when set, replaces the system's bypass list, as in ureq.
     let (list, separator) = match std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
         Ok(list) => (list, ','),
         Err(_) => (key.get_value::<String, _>("ProxyOverride").unwrap_or_default(), ';'),
     };
-    let no_proxy: Vec<&str> = list.split(separator).map(str::trim).filter(|s| !s.is_empty() && *s != "<local>").collect();
-    proxy_from_uri(&uri, &no_proxy)
+    let no_proxy: Vec<&str> = list
+        .split(separator)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "<local>")
+        .collect();
+    Some(ProxySetting::from_server(&raw, &no_proxy))
 }
 
 /// Turn Windows' `ProxyServer` value into the URI ureq can read.
 ///
 /// Windows stores a bare `host:port`, a URI that already carries its scheme, or
-/// one entry per protocol (`http=host:port;https=host:port`). simfleet only
-/// speaks HTTPS, so the `https` entry wins, then `http`; a bare value stands for
-/// both. `None` when nothing usable is there (empty, or only a SOCKS proxy,
-/// which ureq does not support here).
+/// one entry per destination protocol (`http=host:port;https=host:port`).
+/// WFSim uses HTTPS, but a custom server may use HTTP.
 #[cfg(any(windows, test))]
-fn normalize_proxy_server(raw: &str) -> Option<String> {
+fn normalize_proxy_server(raw: &str, secure: bool) -> Option<String> {
     let mut https = None;
     let mut http = None;
+    let mut socks = None;
     let mut bare = None;
     for part in raw.split(';') {
         let part = part.trim();
@@ -91,7 +104,8 @@ fn normalize_proxy_server(raw: &str) -> Option<String> {
             continue;
         }
         match part.split_once('=') {
-            Some((key, value)) => {
+            // An '=' inside a URL or user:password@host is not a scheme map.
+            Some((key, value)) if !key.contains([':', '@', '/']) => {
                 let value = value.trim();
                 if value.is_empty() {
                     continue;
@@ -99,36 +113,48 @@ fn normalize_proxy_server(raw: &str) -> Option<String> {
                 match key.trim().to_ascii_lowercase().as_str() {
                     "https" => https.get_or_insert(value),
                     "http" => http.get_or_insert(value),
+                    "socks" | "socks4" | "socks5" => socks.get_or_insert(value),
                     _ => continue,
                 };
             }
-            None => {
+            _ => {
                 bare.get_or_insert(part);
             }
         }
     }
-    let value = https.or(http).or(bare)?;
-    Some(if value.contains("://") { value.to_string() } else { format!("http://{value}") })
+    let selected = if secure { https.or(http) } else { http };
+    let Some(value) = selected.or(bare) else {
+        return socks.map(|s| format!("socks://{s}"));
+    };
+    Some(if value.contains("://") {
+        value.to_string()
+    } else {
+        format!("http://{value}")
+    })
 }
 
 /// Build a proxy from a URI, with the bypass list attached.
 #[cfg(any(windows, test))]
-fn proxy_from_uri(uri: &str, no_proxy: &[&str]) -> Option<ureq::Proxy> {
-    let parsed: ureq::http::Uri = uri.parse().ok()?;
-    let protocol: ureq::ProxyProtocol = parsed.scheme_str()?.try_into().ok()?;
-    let authority = parsed.authority()?;
-    let host = authority.host();
-    // `Authority::host` keeps IPv6 literals unbracketed; the builder's URI does
-    // need the brackets.
-    let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() };
-    let default_port = if parsed.scheme_str() == Some("https") { 443 } else { 80 };
-    let mut builder = ureq::Proxy::builder(protocol)
-        .host(&host)
-        .port(authority.port_u16().unwrap_or(default_port));
+fn proxy_from_uri(uri: &str, no_proxy: &[&str]) -> Result<ureq::Proxy, &'static str> {
+    const INVALID: &str = "Windows 系统代理地址无效，请检查代理设置后重启";
+    let proxy = ureq::Proxy::new(uri).map_err(|_| INVALID)?;
+    // With socks-proxy disabled ureq panics on an explicit SOCKS connection.
+    if !matches!(proxy.protocol(), ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https) {
+        return Err("不支持 SOCKS 系统代理，请配置 HTTP 或 HTTPS 代理后重启");
+    }
+    let mut builder = ureq::Proxy::builder(proxy.protocol())
+        .host(proxy.host())
+        .port(proxy.port());
+    if let Some(user) = proxy.username() {
+        builder = builder.username(user);
+    }
+    if let Some(pass) = proxy.password() {
+        builder = builder.password(pass);
+    }
     for entry in no_proxy {
         builder = builder.no_proxy(entry);
     }
-    builder.build().ok()
+    builder.build().map_err(|_| INVALID)
 }
 
 #[cfg(test)]
@@ -136,44 +162,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keeps_a_scheme_that_is_already_there() {
-        assert_eq!(normalize_proxy_server("http://127.0.0.1:12450").as_deref(), Some("http://127.0.0.1:12450"));
-        assert_eq!(normalize_proxy_server("https://proxy.example:8443").as_deref(), Some("https://proxy.example:8443"));
-    }
-
-    #[test]
-    fn prefixes_a_bare_host_port() {
-        assert_eq!(normalize_proxy_server("127.0.0.1:12450").as_deref(), Some("http://127.0.0.1:12450"));
-        assert_eq!(normalize_proxy_server(" proxy.example:3128 ").as_deref(), Some("http://proxy.example:3128"));
-    }
-
-    #[test]
-    fn picks_https_then_http_from_per_protocol_list() {
-        assert_eq!(normalize_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443").as_deref(), Some("http://127.0.0.1:8443"));
-        assert_eq!(normalize_proxy_server("http=127.0.0.1:8080;socks=127.0.0.1:1080").as_deref(), Some("http://127.0.0.1:8080"));
-    }
-
-    #[test]
-    fn rejects_empty_or_socks_only() {
-        assert_eq!(normalize_proxy_server(""), None);
-        assert_eq!(normalize_proxy_server("socks=127.0.0.1:1080"), None);
-    }
-
-    #[test]
     fn built_proxy_points_at_the_real_host() {
-        let proxy = proxy_from_uri("http://127.0.0.1:12450", &[]).expect("proxy");
-        assert_eq!(proxy.host(), "127.0.0.1");
-        assert_eq!(proxy.port(), 12450);
+        let settings = ProxySetting::from_server("http://127.0.0.1:12450", &["wfsim.app", "*.local"]);
+        assert!(settings.http.is_none());
+        let proxy = settings.https.unwrap().unwrap();
+        assert_eq!((proxy.host(), proxy.port()), ("127.0.0.1", 12450));
+        assert!(proxy.is_no_proxy(&"https://wfsim.app/api".parse().unwrap()));
+        assert!(!proxy.is_no_proxy(&"https://example.com/".parse().unwrap()));
+        let auth = ProxySetting::from_server("https://user:a=b@proxy.example:8443", &[]);
+        let proxy = auth.https.unwrap().unwrap();
+        assert_eq!(proxy.protocol(), ureq::ProxyProtocol::Https);
+        assert_eq!((proxy.username(), proxy.password()), (Some("user"), Some("a=b")));
+        assert!(!proxy.is_no_proxy(&"https://wfsim.app/api".parse().unwrap()));
     }
 
     #[test]
-    fn built_proxy_attaches_no_proxy_entries() {
-        let proxy = proxy_from_uri("http://127.0.0.1:12450", &["wfsim.app", "*.local"]).expect("proxy");
-        let site: ureq::http::Uri = "https://wfsim.app/api".parse().unwrap();
-        let other: ureq::http::Uri = "https://example.com/".parse().unwrap();
-        assert!(proxy.is_no_proxy(&site));
-        assert!(!proxy.is_no_proxy(&other));
-        let empty = proxy_from_uri("http://127.0.0.1:12450", &[]).expect("proxy");
-        assert!(!empty.is_no_proxy(&site));
+    fn selects_per_protocol_proxy() {
+        let settings = ProxySetting::from_server("http=127.0.0.1:8080;https=127.0.0.1:8443", &[]);
+        assert_eq!(settings.https.unwrap().unwrap().port(), 8443);
+        assert_eq!(settings.http.unwrap().unwrap().unwrap().port(), 8080);
+        let mixed = ProxySetting::from_server("http=127.0.0.1:8080;socks=127.0.0.1:1080", &[]);
+        assert_eq!(mixed.https.unwrap().unwrap().port(), 8080);
+    }
+
+    #[test]
+    fn rejects_socks_without_silently_connecting_directly() {
+        assert!(ProxySetting::from_server("", &[]).https.unwrap().is_none());
+        assert!(ProxySetting::from_server("socks=127.0.0.1:1080", &[]).https.is_err());
+        let error = ProxySetting::from_server("socks5://user:secret@127.0.0.1:1080", &[])
+            .https
+            .unwrap_err();
+        assert!(error.contains("SOCKS") && !error.contains("secret"));
     }
 }
